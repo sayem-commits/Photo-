@@ -13,19 +13,25 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
-        DeleteDC, DeleteObject, EndPaint, FillRect, FrameRect, HDC, HGDIOBJ, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, InvalidateRect, PAINTSTRUCT, RGBQUAD,
-        SRCCOPY, ScreenToClient, StretchDIBits, SetBkMode, SetTextColor, SetBrushOrgEx,
-        SetStretchBltMode,
-        SelectObject, TextOutW, TRANSPARENT, UpdateWindow, HALFTONE,
+    Graphics::{
+        Dwm::{
+            DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        },
+        Gdi::{
+            BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
+            CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect, HDC, HGDIOBJ,
+            LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SelectObject, SetBkMode, SetBrushOrgEx,
+            SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, UpdateWindow, HALFTONE,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, InvalidateRect, RGBQUAD,
+            SRCCOPY, ScreenToClient, TRANSPARENT,
+        },
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
-            ReleaseCapture, SetCapture, VK_ADD, VK_HOME, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS,
-            VK_RIGHT, VK_SUBTRACT,
+            ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_ADD,
+            VK_HOME, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SUBTRACT,
         },
         Controls::Dialogs::{
             GetOpenFileNameW, OPENFILENAMEW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
@@ -43,27 +49,17 @@ use windows_sys::Win32::{
     },
 };
 
-const TOOLBAR_HEIGHT: i32 = 62;
-const STATUS_BAR_HEIGHT: i32 = 42;
-const TOOLBAR_BUTTON_HEIGHT: i32 = 38;
+const NAV_BUTTON_SIZE: i32 = 54;
+const NAV_EDGE_INSET: i32 = 24;
 const MAX_BACKBUFFER_PIXELS: u64 = 16_000_000;
 const MAX_DIRECTORY_NAVIGATION_ITEMS: usize = 10_000;
 const CLASS_NAME: &str = "PhotoLite.NativeWindow";
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ToolbarAction {
-    Open,
+enum NavigationAction {
     Previous,
     Next,
-    ZoomOut,
-    ZoomIn,
-    Fit,
-}
-
-struct ToolbarButton {
-    action: ToolbarAction,
-    label: &'static str,
-    rect: RECT,
 }
 
 struct PanDrag {
@@ -86,7 +82,11 @@ struct AppState {
     pan_x: f32,
     pan_y: f32,
     dragging: Option<PanDrag>,
-    pressed_toolbar: Option<ToolbarAction>,
+    mouse_inside: bool,
+    mouse_tracking: bool,
+    mouse_x: i32,
+    mouse_y: i32,
+    pressed_navigation: Option<NavigationAction>,
     status: String,
 }
 
@@ -105,7 +105,11 @@ impl AppState {
             pan_x: 0.0,
             pan_y: 0.0,
             dragging: None,
-            pressed_toolbar: None,
+            mouse_inside: false,
+            mouse_tracking: false,
+            mouse_x: 0,
+            mouse_y: 0,
+            pressed_navigation: None,
             status: "Press O to open images".to_owned(),
         })
     }
@@ -131,7 +135,7 @@ impl AppState {
         self.pan_x = 0.0;
         self.pan_y = 0.0;
         self.dragging = None;
-        self.pressed_toolbar = None;
+        self.pressed_navigation = None;
         self.load_current();
     }
 
@@ -141,7 +145,7 @@ impl AppState {
         self.pan_x = 0.0;
         self.pan_y = 0.0;
         self.dragging = None;
-        self.pressed_toolbar = None;
+        self.pressed_navigation = None;
         let Some(path) = self.files.get(self.index).cloned() else {
             self.status = "Press O to open images".to_owned();
             self.update_title();
@@ -252,14 +256,14 @@ impl AppState {
 
     fn viewport_metrics(&self) -> (i32, i32, i32, i32) {
         if self.hwnd.is_null() {
-            return (1, 1, 0, TOOLBAR_HEIGHT);
+            return (1, 1, 0, 0);
         }
         let mut client: RECT = unsafe { zeroed() };
         unsafe { GetClientRect(self.hwnd, &mut client) };
         let width = (client.right - client.left).max(1);
-        let height = (client.bottom - client.top - TOOLBAR_HEIGHT - STATUS_BAR_HEIGHT).max(1);
+        let height = (client.bottom - client.top).max(1);
         let center_x = client.left + width / 2;
-        let center_y = client.top + TOOLBAR_HEIGHT + height / 2;
+        let center_y = client.top + height / 2;
         (width, height, center_x, center_y)
     }
 
@@ -280,8 +284,7 @@ impl AppState {
         let (area_width, area_height, center_x, center_y) = self.viewport_metrics();
         let ratio = new_zoom / old_zoom;
         let (anchor_x, anchor_y) = if (0..area_width).contains(&anchor_x)
-            && anchor_y >= TOOLBAR_HEIGHT
-            && anchor_y < TOOLBAR_HEIGHT + area_height
+            && (0..area_height).contains(&anchor_y)
         {
             (anchor_x as f32, anchor_y as f32)
         } else {
@@ -358,18 +361,6 @@ impl AppState {
         self.index + 1 < self.files.len()
     }
 
-    fn handle_toolbar_action(&mut self, action: ToolbarAction, hwnd: HWND) {
-        match action {
-            ToolbarAction::Open => self.open_selection(open_dialog(hwnd)),
-            ToolbarAction::Previous if self.can_go_previous() => self.navigate(-1),
-            ToolbarAction::Next if self.can_go_next() => self.navigate(1),
-            ToolbarAction::ZoomOut if self.active_frame.is_some() => self.zoom_by(1.0 / 1.2),
-            ToolbarAction::ZoomIn if self.active_frame.is_some() => self.zoom_by(1.2),
-            ToolbarAction::Fit => self.fit_to_window(),
-            _ => {}
-        }
-    }
-
     fn update_title(&self) {
         if self.hwnd.is_null() {
             return;
@@ -382,29 +373,6 @@ impl AppState {
         let wide = wide_z(&title);
         unsafe {
             SetWindowTextW(self.hwnd, wide.as_ptr());
-        }
-    }
-
-    fn status_line(&self) -> String {
-        if let Some(frame) = &self.active_frame {
-            let current = if self.status.starts_with("Preview") {
-                "Preview"
-            } else {
-                "Ready"
-            };
-            let position = if self.files.is_empty() {
-                "0 / 0".to_owned()
-            } else {
-                format!("{} / {}", self.index + 1, self.files.len())
-            };
-            format!(
-                "{current}  ·  {} × {}  ·  {position}  ·  {:.0}%  |  Scroll to zoom · drag to pan · ←/→ browse · Home fit",
-                frame.source_width,
-                frame.source_height,
-                self.zoom * 100.0
-            )
-        } else {
-            format!("{}  |  Choose a photo with Open or press O", self.status)
         }
     }
 
@@ -464,6 +432,7 @@ pub fn run() -> Result<(), String> {
     app.set_window(hwnd);
 
     unsafe {
+        set_dark_window_theme(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
     }
@@ -487,6 +456,23 @@ pub fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+unsafe fn set_dark_window_theme(hwnd: HWND) {
+    let dark_mode = 1i32;
+    DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+        (&dark_mode as *const i32).cast::<c_void>(),
+        size_of::<i32>() as u32,
+    );
+    let rounded_corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+        (&rounded_corners as *const i32).cast::<c_void>(),
+        size_of::<i32>() as u32,
+    );
 }
 
 unsafe extern "system" fn window_proc(
@@ -524,30 +510,61 @@ unsafe extern "system" fn window_proc(
             let mut client: RECT = zeroed();
             GetClientRect(hwnd, &mut client);
             let width = client.right - client.left;
-            let should_capture = {
+            let height = client.bottom - client.top;
+            let (should_capture, start_tracking) = {
                 let state = &mut *state_ptr;
-                state.pressed_toolbar = toolbar_action_at(width, x, y);
-                state.pressed_toolbar.is_some()
-                    || (y >= TOOLBAR_HEIGHT
-                        && y < client.bottom - STATUS_BAR_HEIGHT
-                        && state.begin_pan(x, y))
+                state.mouse_inside = true;
+                state.mouse_x = x;
+                state.mouse_y = y;
+                let hit = state
+                    .active_frame
+                    .as_ref()
+                    .and_then(|_| navigation_action_at(width, height, x, y));
+                let should_capture = if let Some(action) = hit {
+                    let enabled = match action {
+                        NavigationAction::Previous => state.can_go_previous(),
+                        NavigationAction::Next => state.can_go_next(),
+                    };
+                    state.pressed_navigation = enabled.then_some(action);
+                    enabled
+                } else {
+                    state.pressed_navigation = None;
+                    state.begin_pan(x, y)
+                };
+                let start_tracking = !state.mouse_tracking;
+                state.mouse_tracking = true;
+                (should_capture, start_tracking)
             };
+            (*state_ptr).invalidate();
+            if start_tracking {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tracking) == 0 {
+                    (*state_ptr).mouse_tracking = false;
+                }
+            }
             if should_capture {
                 SetCapture(hwnd);
             }
             0
         }
         WM_LBUTTONUP if !state_ptr.is_null() => {
+            let (x, y) = point_from_lparam(lparam);
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let width = client.right - client.left;
+            let height = client.bottom - client.top;
             let (release_capture, action) = {
                 let state = &mut *state_ptr;
                 if state.dragging.is_some() {
                     state.end_pan();
                     (true, None)
-                } else if let Some(pressed) = state.pressed_toolbar.take() {
-                    let (x, y) = point_from_lparam(lparam);
-                    let mut client: RECT = zeroed();
-                    GetClientRect(hwnd, &mut client);
-                    let released = toolbar_action_at(client.right - client.left, x, y);
+                } else if let Some(pressed) = state.pressed_navigation.take() {
+                    let released = navigation_action_at(width, height, x, y);
                     (true, (released == Some(pressed)).then_some(pressed))
                 } else {
                     (false, None)
@@ -557,7 +574,10 @@ unsafe extern "system" fn window_proc(
                 ReleaseCapture();
             }
             if let Some(action) = action {
-                (*state_ptr).handle_toolbar_action(action, hwnd);
+                match action {
+                    NavigationAction::Previous => (*state_ptr).navigate(-1),
+                    NavigationAction::Next => (*state_ptr).navigate(1),
+                }
             }
             0
         }
@@ -577,18 +597,68 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_MOUSEMOVE if !state_ptr.is_null() => {
-            let state = &mut *state_ptr;
-            if state.dragging.is_some() {
-                let (x, y) = point_from_lparam(lparam);
-                state.pan_to(x, y);
-                0
-            } else {
-                DefWindowProcW(hwnd, message, wparam, lparam)
+            let (x, y) = point_from_lparam(lparam);
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let width = client.right - client.left;
+            let height = client.bottom - client.top;
+            let inside = x >= 0 && x < width && y >= 0 && y < height;
+            let (start_tracking, redraw, dragging) = {
+                let state = &mut *state_ptr;
+                let old_action = if state.mouse_inside {
+                    navigation_action_at(width, height, state.mouse_x, state.mouse_y)
+                } else {
+                    None
+                };
+                let new_action = if inside {
+                    navigation_action_at(width, height, x, y)
+                } else {
+                    None
+                };
+                let redraw = state.mouse_inside != inside || old_action != new_action;
+                state.mouse_inside = inside;
+                state.mouse_x = x;
+                state.mouse_y = y;
+                let start_tracking = inside && !state.mouse_tracking;
+                if start_tracking {
+                    state.mouse_tracking = true;
+                } else if !inside {
+                    state.mouse_tracking = false;
+                }
+                (start_tracking, redraw, state.dragging.is_some())
+            };
+            if start_tracking {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tracking) == 0 {
+                    (*state_ptr).mouse_tracking = false;
+                }
             }
+            if redraw {
+                (*state_ptr).invalidate();
+            }
+            if dragging {
+                (*state_ptr).pan_to(x, y);
+            }
+            0
+        }
+        WM_MOUSELEAVE if !state_ptr.is_null() => {
+            let state = &mut *state_ptr;
+            let redraw = state.mouse_inside;
+            state.mouse_inside = false;
+            state.mouse_tracking = false;
+            if redraw {
+                state.invalidate();
+            }
+            0
         }
         WM_CAPTURECHANGED if !state_ptr.is_null() => {
             (*state_ptr).end_pan();
-            (*state_ptr).pressed_toolbar = None;
+            (*state_ptr).pressed_navigation = None;
             0
         }
         WM_MOUSEWHEEL if !state_ptr.is_null() => {
@@ -626,101 +696,31 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-fn toolbar_buttons(width: i32) -> [ToolbarButton; 6] {
-    let top = (TOOLBAR_HEIGHT - TOOLBAR_BUTTON_HEIGHT) / 2;
-    let bottom = top + TOOLBAR_BUTTON_HEIGHT;
-    if width < 620 {
-        [
-            ToolbarButton {
-                action: ToolbarAction::Open,
-                label: "Open",
-                rect: RECT { left: 12, top, right: 58, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::Previous,
-                label: "‹",
-                rect: RECT { left: 64, top, right: 96, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::Next,
-                label: "›",
-                rect: RECT { left: 102, top, right: 134, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::ZoomOut,
-                label: "−",
-                rect: RECT { left: width - 134, top, right: width - 102, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::ZoomIn,
-                label: "+",
-                rect: RECT { left: width - 98, top, right: width - 66, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::Fit,
-                label: "Fit",
-                rect: RECT { left: width - 60, top, right: width - 12, bottom },
-            },
-        ]
-    } else {
-        [
-            ToolbarButton {
-                action: ToolbarAction::Open,
-                label: "Open",
-                rect: RECT { left: 16, top, right: 84, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::Previous,
-                label: "‹ Previous",
-                rect: RECT { left: 92, top, right: 170, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::Next,
-                label: "Next ›",
-                rect: RECT { left: 178, top, right: 250, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::ZoomOut,
-                label: "−",
-                rect: RECT { left: width - 218, top, right: width - 182, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::ZoomIn,
-                label: "+",
-                rect: RECT { left: width - 120, top, right: width - 84, bottom },
-            },
-            ToolbarButton {
-                action: ToolbarAction::Fit,
-                label: "Fit",
-                rect: RECT { left: width - 76, top, right: width - 16, bottom },
-            },
-        ]
-    }
-}
-
-fn toolbar_zoom_label_rect(width: i32) -> RECT {
-    let top = (TOOLBAR_HEIGHT - TOOLBAR_BUTTON_HEIGHT) / 2;
+fn navigation_button_rect(width: i32, height: i32, action: NavigationAction) -> RECT {
+    let width = width.max(0);
+    let height = height.max(0);
+    let horizontal_space = ((width - NAV_EDGE_INSET * 2).max(0)) / 2;
+    let size = NAV_BUTTON_SIZE.min(horizontal_space).min(height);
+    let left = match action {
+        NavigationAction::Previous => NAV_EDGE_INSET,
+        NavigationAction::Next => width - NAV_EDGE_INSET - size,
+    };
+    let top = (height - size) / 2;
     RECT {
-        left: width - 178,
+        left,
         top,
-        right: width - 126,
-        bottom: top + TOOLBAR_BUTTON_HEIGHT,
+        right: left + size,
+        bottom: top + size,
     }
 }
 
-fn toolbar_action_at(width: i32, x: i32, y: i32) -> Option<ToolbarAction> {
-    if !(0..TOOLBAR_HEIGHT).contains(&y) {
-        return None;
-    }
-    toolbar_buttons(width)
+fn navigation_action_at(width: i32, height: i32, x: i32, y: i32) -> Option<NavigationAction> {
+    [NavigationAction::Previous, NavigationAction::Next]
         .into_iter()
-        .find(|button| {
-            x >= button.rect.left
-                && x < button.rect.right
-                && y >= button.rect.top
-                && y < button.rect.bottom
+        .find(|action| {
+            let rect = navigation_button_rect(width, height, *action);
+            x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
         })
-        .map(|button| button.action)
 }
 
 fn files_for_single_selection(selected: PathBuf) -> (Vec<PathBuf>, usize) {
@@ -898,12 +898,9 @@ unsafe fn paint_scene(dc: HDC, app: &AppState, client: &RECT) {
         ),
     );
     SetBkMode(dc, TRANSPARENT as i32);
-    draw_toolbar(dc, app, client.right - client.left);
 
     let area_width = (client.right - client.left).max(1);
-    let area_height =
-        (client.bottom - client.top - TOOLBAR_HEIGHT - STATUS_BAR_HEIGHT).max(1);
-    let area_top = client.top + TOOLBAR_HEIGHT;
+    let area_height = (client.bottom - client.top).max(1);
     if let Some(frame) = &app.active_frame {
         draw_frame(
             dc,
@@ -912,134 +909,100 @@ unsafe fn paint_scene(dc: HDC, app: &AppState, client: &RECT) {
             app.pan_x,
             app.pan_y,
             client.left,
-            area_top,
+            client.top,
             area_width,
             area_height,
         );
+        if app.mouse_inside {
+            draw_navigation_controls(dc, app, area_width, area_height);
+        }
     } else {
         let hint = if app.status == "Press O to open images" {
-            "Choose a photo with Open or press O"
+            "Press O to open photos"
         } else {
             app.status.as_str()
         };
-        SetTextColor(dc, rgb(205, 209, 220));
-        draw_centered_text(dc, hint, client.left, area_top, area_width, area_height);
-    }
-
-    let status_rect = RECT {
-        left: client.left,
-        top: client.bottom - STATUS_BAR_HEIGHT,
-        right: client.right,
-        bottom: client.bottom,
-    };
-    fill_rect(dc, &status_rect, rgb(37, 40, 48));
-    SetTextColor(dc, rgb(226, 229, 236));
-    draw_text(dc, client.left + 14, client.bottom - 27, &app.status_line());
-}
-
-unsafe fn draw_toolbar(dc: HDC, app: &AppState, width: i32) {
-    let toolbar = RECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: TOOLBAR_HEIGHT,
-    };
-    fill_rect(dc, &toolbar, rgb(29, 32, 39));
-
-    for button in toolbar_buttons(width) {
-        let enabled = match button.action {
-            ToolbarAction::Open => true,
-            ToolbarAction::Previous => app.can_go_previous(),
-            ToolbarAction::Next => app.can_go_next(),
-            ToolbarAction::ZoomOut | ToolbarAction::ZoomIn | ToolbarAction::Fit => {
-                app.active_frame.is_some()
-            }
-        };
-        let is_primary = matches!(button.action, ToolbarAction::Open);
-        let fill = if !enabled {
-            rgb(38, 41, 48)
-        } else if is_primary {
-            rgb(46, 105, 190)
-        } else {
-            rgb(47, 51, 60)
-        };
-        let border = if !enabled {
-            rgb(45, 48, 55)
-        } else if is_primary {
-            rgb(68, 129, 208)
-        } else {
-            rgb(68, 73, 84)
-        };
-        let text = if enabled {
-            rgb(240, 242, 246)
-        } else {
-            rgb(126, 130, 139)
-        };
-        draw_button(dc, &button.rect, button.label, fill, border, text);
-    }
-
-    if width >= 620 {
-        let zoom_label = format!("{:.0}%", app.zoom * 100.0);
-        let zoom_rect = toolbar_zoom_label_rect(width);
-        SetTextColor(dc, rgb(219, 223, 232));
-        draw_centered_text(
-            dc,
-            &zoom_label,
-            zoom_rect.left,
-            zoom_rect.top,
-            zoom_rect.right - zoom_rect.left,
-            zoom_rect.bottom - zoom_rect.top,
-        );
-    }
-
-    let (title_left, title_right) = if width < 620 {
-        (142, width - 140)
-    } else {
-        (266, width - 226)
-    };
-    if title_right > title_left {
-        let title = app
-            .files
-            .get(app.index)
-            .map(|path| file_name(path))
-            .unwrap_or_else(|| "PhotoLite".to_owned());
-        let max_chars = ((title_right - title_left) / 8).max(0) as usize;
-        let title = truncate_text(&title, max_chars);
-        SetTextColor(dc, rgb(231, 234, 240));
-        draw_centered_text(
-            dc,
-            &title,
-            title_left,
-            0,
-            title_right - title_left,
-            TOOLBAR_HEIGHT,
-        );
+        SetTextColor(dc, rgb(218, 221, 228));
+        draw_centered_text(dc, hint, client.left, client.top, area_width, area_height);
     }
 }
 
-unsafe fn draw_button(
+unsafe fn draw_navigation_controls(dc: HDC, app: &AppState, width: i32, height: i32) {
+    for action in [NavigationAction::Previous, NavigationAction::Next] {
+        let enabled = match action {
+            NavigationAction::Previous => app.can_go_previous(),
+            NavigationAction::Next => app.can_go_next(),
+        };
+        let hovered = navigation_action_at(width, height, app.mouse_x, app.mouse_y) == Some(action);
+        let rect = navigation_button_rect(width, height, action);
+        draw_navigation_button(dc, &rect, action, enabled, hovered);
+    }
+}
+
+unsafe fn draw_navigation_button(
     dc: HDC,
     rect: &RECT,
-    label: &str,
-    fill: u32,
-    border_color: u32,
-    text_color: u32,
+    action: NavigationAction,
+    enabled: bool,
+    hovered: bool,
 ) {
-    fill_rect(dc, rect, fill);
-    let border = CreateSolidBrush(border_color);
-    if !border.is_null() {
-        FrameRect(dc, rect, border);
-        DeleteObject(border as HGDIOBJ);
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
     }
-    SetTextColor(dc, text_color);
-    draw_centered_text(
-        dc,
-        label,
-        rect.left,
-        rect.top,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
-    );
+    let fill = if !enabled {
+        rgb(29, 31, 36)
+    } else if hovered {
+        rgb(61, 64, 72)
+    } else {
+        rgb(39, 42, 48)
+    };
+    let border = if !enabled {
+        rgb(48, 51, 58)
+    } else if hovered {
+        rgb(99, 103, 113)
+    } else {
+        rgb(70, 74, 83)
+    };
+    let arrow = if enabled {
+        rgb(232, 234, 239)
+    } else {
+        rgb(102, 106, 115)
+    };
+    let brush = CreateSolidBrush(fill);
+    let border_pen = CreatePen(PS_SOLID, 1, border);
+    let arrow_pen = CreatePen(PS_SOLID, 2, arrow);
+    if brush.is_null() || border_pen.is_null() || arrow_pen.is_null() {
+        if !brush.is_null() {
+            DeleteObject(brush as HGDIOBJ);
+        }
+        if !border_pen.is_null() {
+            DeleteObject(border_pen as HGDIOBJ);
+        }
+        if !arrow_pen.is_null() {
+            DeleteObject(arrow_pen as HGDIOBJ);
+        }
+        return;
+    }
+
+    let previous_brush = SelectObject(dc, brush as HGDIOBJ);
+    let previous_pen = SelectObject(dc, border_pen as HGDIOBJ);
+    Ellipse(dc, rect.left, rect.top, rect.right, rect.bottom);
+    let old_arrow_pen = SelectObject(dc, arrow_pen as HGDIOBJ);
+    let center_x = (rect.left + rect.right) / 2;
+    let center_y = (rect.top + rect.bottom) / 2;
+    let (start_x, end_x) = match action {
+        NavigationAction::Previous => (center_x + 5, center_x - 5),
+        NavigationAction::Next => (center_x - 5, center_x + 5),
+    };
+    MoveToEx(dc, start_x, center_y - 9, null_mut());
+    LineTo(dc, end_x, center_y);
+    LineTo(dc, start_x, center_y + 9);
+    SelectObject(dc, old_arrow_pen);
+    SelectObject(dc, previous_pen);
+    SelectObject(dc, previous_brush);
+    DeleteObject(arrow_pen as HGDIOBJ);
+    DeleteObject(border_pen as HGDIOBJ);
+    DeleteObject(brush as HGDIOBJ);
 }
 
 unsafe fn draw_frame(
@@ -1156,18 +1119,6 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn truncate_text(value: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if value.chars().count() <= max_chars {
-        return value.to_owned();
-    }
-    let mut truncated: String = value.chars().take(max_chars.saturating_sub(1)).collect();
-    truncated.push('…');
-    truncated
-}
-
 fn wide_z(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1202,16 +1153,18 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_buttons_hit_test_in_wide_and_compact_layouts() {
-        for width in [1080, 480] {
-            let button = toolbar_buttons(width)
-                .into_iter()
-                .find(|button| button.action == ToolbarAction::Next)
-                .unwrap();
-            let x = (button.rect.left + button.rect.right) / 2;
-            let y = (button.rect.top + button.rect.bottom) / 2;
-            assert_eq!(toolbar_action_at(width, x, y), Some(ToolbarAction::Next));
+    fn side_navigation_buttons_hit_test_and_stay_separated() {
+        for (width, height) in [(1080, 720), (480, 480), (320, 280)] {
+            for action in [NavigationAction::Previous, NavigationAction::Next] {
+                let rect = navigation_button_rect(width, height, action);
+                let x = (rect.left + rect.right) / 2;
+                let y = (rect.top + rect.bottom) / 2;
+                assert_eq!(navigation_action_at(width, height, x, y), Some(action));
+            }
+            let previous = navigation_button_rect(width, height, NavigationAction::Previous);
+            let next = navigation_button_rect(width, height, NavigationAction::Next);
+            assert!(previous.right <= next.left);
+            assert_eq!(navigation_action_at(width, height, width / 2, height / 2), None);
         }
-        assert_eq!(toolbar_action_at(1080, 300, TOOLBAR_HEIGHT), None);
     }
 }

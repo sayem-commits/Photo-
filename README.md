@@ -5,7 +5,8 @@ PhotoLite is a small, native Rust photo viewer for Windows 10 x64. It uses Win32
 ## What it does
 
 - Opens one or many images from the command line, Explorer, or the multi-select **Open** dialog (`O`). With one photo selected, it finds up to 10,000 supported images in that folder so **Previous**, **Next**, or **← / →** can browse the set; navigation stops at the first and last photo.
-- Provides toolbar controls for **Open**, **Previous**, **Next**, **− / + zoom**, and **Fit**. The mouse wheel zooms toward the pointer, drag pans a zoomed image, **Home** resets fit, and double-buffered redraws reduce flicker while interacting.
+- Uses a full-window photo canvas with no toolbar or status panel. Rounded dark Previous/Next arrows appear on the sides only while the pointer is over the photo; the native title bar uses Windows dark mode and rounded corners where supported.
+- Keeps **O** to open, **← / →** to browse, **+ / −** and pointer-anchored wheel zoom, **Home** to fit, and drag-to-pan when zoomed. Double-buffered painting reduces flicker.
 - Shows a small fit-to-window preview first, then replaces it with a tiled display raster. Large images are reduced to a maximum 2048 px long edge and split into 512 px tiles; the full-resolution source is discarded after the reduced raster is made.
 - Applies EXIF orientation from JPEG metadata.
 - Decodes off the UI thread. Two bounded worker threads share a decode gate so two memory-heavy source decodes do not run at once. Results use a bounded 64 MiB / 8-entry LRU cache and a bounded work/result queue.
@@ -49,4 +50,4 @@ To build the installer locally, build the default release first, install Inno Se
 
 ## Smoke tests
 
-`cargo test` covers viewer navigation discovery and toolbar hit-testing, corrupt-image handling, Unicode decoding and selection, and both entry and byte bounds of the LRU cache. The tests run in the Windows x64 workflow.
+`cargo test` covers viewer navigation discovery and side-arrow hit-testing/layout, corrupt-image handling, Unicode decoding and selection, and both entry and byte bounds of the LRU cache. The tests run in the Windows x64 workflow.
