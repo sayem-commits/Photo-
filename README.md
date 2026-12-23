@@ -6,6 +6,7 @@ PhotoLite is a small, native Rust photo viewer for Windows 10 x64. It uses Win32
 
 - Opens one or many images from the command line, Explorer, or the multi-select **Open** dialog (`O`). With one photo selected, it finds up to 10,000 supported images in that folder so **Previous**, **Next**, or **← / →** can browse the set; navigation stops at the first and last photo.
 - Uses a full-window photo canvas with no toolbar or status panel. Dark-keylined Previous/Next chevrons sit at the sides and appear only while the pointer is over the photo; they have no circular button background. The native title bar uses Windows dark mode and rounded corners where supported.
+- Embeds the selected rounded-corner, multicolor PhotoLite icon in the Windows executable and uses it for the window and installer shortcuts.
 - Keeps **O** to open, **← / →** to browse, **+ / −** and pointer-anchored wheel zoom, **Home** to fit, and drag-to-pan when zoomed. Double-buffered painting reduces flicker.
 - Keeps the last photo on canvas until the next preview is ready, avoiding an empty flash during navigation. It then replaces the preview with one top-down BGRA display buffer; large images are reduced to a maximum 2048 px long edge and the full-resolution source is discarded.
 - Applies EXIF orientation from JPEG metadata.
@@ -17,7 +18,7 @@ The UI appears before decoding begins, so startup is non-blocking. The `<1 s` co
 
 ## Build
 
-Rust 1.88 or newer is required. On a Windows x64 developer prompt:
+Rust 1.88 or newer and the Windows SDK resource compiler are required. On a Windows x64 developer prompt:
 
 ```powershell
 cargo test --no-default-features
