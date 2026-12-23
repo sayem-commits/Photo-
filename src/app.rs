@@ -17,7 +17,8 @@ use windows_sys::Win32::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
         DeleteDC, DeleteObject, EndPaint, FillRect, FrameRect, HDC, HGDIOBJ, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, InvalidateRect, PAINTSTRUCT, RGBQUAD,
-        SRCCOPY, StretchDIBits, SetBkMode, SetTextColor, SetBrushOrgEx, SetStretchBltMode,
+        SRCCOPY, ScreenToClient, StretchDIBits, SetBkMode, SetTextColor, SetBrushOrgEx,
+        SetStretchBltMode,
         SelectObject, TextOutW, TRANSPARENT, UpdateWindow, HALFTONE,
     },
     System::LibraryLoader::GetModuleHandleW,
@@ -32,8 +33,8 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-            GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, ScreenToClient,
-            SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WNDCLASSW,
+            GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+            SetWindowTextW, ShowWindow, TranslateMessage, WNDCLASSW,
             CREATESTRUCTW, MSG, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW,
             SW_SHOW, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
             WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
@@ -797,6 +798,7 @@ fn point_from_lparam(value: LPARAM) -> (i32, i32) {
 }
 
 fn open_dialog(hwnd: HWND) -> Vec<PathBuf> {
+    #[allow(unused_mut)]
     let mut patterns = vec![
         "*.jpg", "*.jpeg", "*.png", "*.webp", "*.bmp", "*.qoi",
     ];
