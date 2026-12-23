@@ -169,11 +169,11 @@ fn decode_bounded_raster(path: &Path) -> Result<(DynamicImage, u32, u32), String
         .map_err(|error| format!("{}: {error}", path.display()))?
         .with_guessed_format()
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    reader.limits(Limits {
-        max_image_width: Some(MAX_SOURCE_DIMENSION),
-        max_image_height: Some(MAX_SOURCE_DIMENSION),
-        max_alloc: Some(MAX_DECODE_ALLOCATION),
-    });
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
+    limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOCATION);
+    reader.limits(limits);
 
     let mut decoder = reader
         .into_decoder()
