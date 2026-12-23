@@ -5,22 +5,34 @@ use photolite::{
 use std::{
     collections::HashSet,
     ffi::c_void,
+    fs,
     mem::{size_of, zeroed},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::Arc,
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HDC, HGDIOBJ,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, InvalidateRect, PAINTSTRUCT,
-        RGBQUAD, SRCCOPY, StretchDIBits, SetBkMode, SetTextColor, SetBrushOrgEx,
-        SetStretchBltMode, TextOutW, TRANSPARENT, UpdateWindow, HALFTONE,
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::{
+        Dwm::{
+            DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        },
+        Gdi::{
+            BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
+            CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect, HDC, HGDIOBJ,
+            LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SelectObject, SetBkMode, SetBrushOrgEx,
+            SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, UpdateWindow, HALFTONE,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, InvalidateRect, RGBQUAD,
+            SRCCOPY, ScreenToClient, TRANSPARENT,
+        },
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Input::KeyboardAndMouse::{VK_ADD, VK_HOME, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SUBTRACT},
+        Input::KeyboardAndMouse::{
+            ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_ADD,
+            VK_HOME, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SUBTRACT,
+        },
         Controls::Dialogs::{
             GetOpenFileNameW, OPENFILENAMEW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
             OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
@@ -28,16 +40,34 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
             GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-            SetWindowTextW, ShowWindow, TranslateMessage,
-            WNDCLASSW, CREATESTRUCTW, MSG, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
-            IDC_ARROW, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEWHEEL,
-            WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+            SetWindowTextW, ShowWindow, TranslateMessage, WNDCLASSW,
+            CREATESTRUCTW, MSG, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW,
+            SW_SHOW, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+            WM_SIZE, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
         },
     },
 };
 
-const STATUS_BAR_HEIGHT: i32 = 42;
+const NAV_BUTTON_SIZE: i32 = 54;
+const NAV_EDGE_INSET: i32 = 24;
+const MAX_BACKBUFFER_PIXELS: u64 = 16_000_000;
+const MAX_DIRECTORY_NAVIGATION_ITEMS: usize = 10_000;
 const CLASS_NAME: &str = "PhotoLite.NativeWindow";
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NavigationAction {
+    Previous,
+    Next,
+}
+
+struct PanDrag {
+    start_x: i32,
+    start_y: i32,
+    pan_x: f32,
+    pan_y: f32,
+}
 
 struct AppState {
     hwnd: HWND,
@@ -49,6 +79,14 @@ struct AppState {
     active_frame: Option<Arc<Frame>>,
     pending: HashSet<PathBuf>,
     zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    dragging: Option<PanDrag>,
+    mouse_inside: bool,
+    mouse_tracking: bool,
+    mouse_x: i32,
+    mouse_y: i32,
+    pressed_navigation: Option<NavigationAction>,
     status: String,
 }
 
@@ -64,6 +102,14 @@ impl AppState {
             active_frame: None,
             pending: HashSet::new(),
             zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            dragging: None,
+            mouse_inside: false,
+            mouse_tracking: false,
+            mouse_x: 0,
+            mouse_y: 0,
+            pressed_navigation: None,
             status: "Press O to open images".to_owned(),
         })
     }
@@ -74,19 +120,32 @@ impl AppState {
     }
 
     fn open_selection(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        let paths = normalize_selection(paths);
+        let mut paths = normalize_selection(paths);
         if paths.is_empty() {
             return;
         }
-        self.files = paths;
-        self.index = 0;
+        let (files, index) = if paths.len() == 1 {
+            files_for_single_selection(paths.pop().unwrap())
+        } else {
+            (paths, 0)
+        };
+        self.files = files;
+        self.index = index;
         self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.dragging = None;
+        self.pressed_navigation = None;
         self.load_current();
     }
 
     fn load_current(&mut self) {
         self.active_frame = None;
         self.zoom = self.zoom.clamp(0.1, 8.0);
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.dragging = None;
+        self.pressed_navigation = None;
         let Some(path) = self.files.get(self.index).cloned() else {
             self.status = "Press O to open images".to_owned();
             self.update_title();
@@ -125,18 +184,14 @@ impl AppState {
     }
 
     fn schedule_neighbors(&mut self) {
-        if self.files.len() < 2 {
-            return;
+        let mut candidates = Vec::with_capacity(2);
+        if self.index > 0 {
+            candidates.push(self.files[self.index - 1].clone());
         }
-        let count = self.files.len();
-        let candidates = [
-            self.files[(self.index + 1) % count].clone(),
-            self.files[(self.index + count - 1) % count].clone(),
-        ];
+        if self.index + 1 < self.files.len() {
+            candidates.push(self.files[self.index + 1].clone());
+        }
         for path in candidates {
-            if self.is_current_path(&path) {
-                continue;
-            }
             self.enqueue(path, false);
         }
     }
@@ -145,8 +200,11 @@ impl AppState {
         if self.files.is_empty() {
             return;
         }
-        let count = self.files.len() as isize;
-        self.index = (self.index as isize + delta).rem_euclid(count) as usize;
+        let next = self.index as isize + delta;
+        if next < 0 || next >= self.files.len() as isize {
+            return;
+        }
+        self.index = next as usize;
         self.load_current();
     }
 
@@ -163,6 +221,7 @@ impl AppState {
                 WorkerEvent::Preview { id: _, path, frame } => {
                     if self.is_current_path(&path) {
                         self.active_frame = Some(Arc::new(frame));
+                        self.clamp_pan();
                         self.status = "Preview ready · preparing tiled fit image".to_owned();
                         self.invalidate();
                     }
@@ -173,6 +232,7 @@ impl AppState {
                     self.cache.insert(path.clone(), Arc::clone(&frame));
                     if self.is_current_path(&path) {
                         self.active_frame = Some(frame);
+                        self.clamp_pan();
                         self.status = "Ready".to_owned();
                         self.schedule_neighbors();
                         self.invalidate();
@@ -194,9 +254,111 @@ impl AppState {
         }
     }
 
+    fn viewport_metrics(&self) -> (i32, i32, i32, i32) {
+        if self.hwnd.is_null() {
+            return (1, 1, 0, 0);
+        }
+        let mut client: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut client) };
+        let width = (client.right - client.left).max(1);
+        let height = (client.bottom - client.top).max(1);
+        let center_x = client.left + width / 2;
+        let center_y = client.top + height / 2;
+        (width, height, center_x, center_y)
+    }
+
     fn zoom_by(&mut self, factor: f32) {
-        self.zoom = (self.zoom * factor).clamp(0.1, 8.0);
+        let (_, _, center_x, center_y) = self.viewport_metrics();
+        self.zoom_at(factor, center_x, center_y);
+    }
+
+    fn zoom_at(&mut self, factor: f32, anchor_x: i32, anchor_y: i32) {
+        if self.active_frame.is_none() {
+            return;
+        }
+        let old_zoom = self.zoom;
+        let new_zoom = (old_zoom * factor).clamp(0.1, 8.0);
+        if (new_zoom - old_zoom).abs() < f32::EPSILON {
+            return;
+        }
+        let (area_width, area_height, center_x, center_y) = self.viewport_metrics();
+        let ratio = new_zoom / old_zoom;
+        let (anchor_x, anchor_y) = if (0..area_width).contains(&anchor_x)
+            && (0..area_height).contains(&anchor_y)
+        {
+            (anchor_x as f32, anchor_y as f32)
+        } else {
+            (center_x as f32, center_y as f32)
+        };
+        self.pan_x += (anchor_x - center_x as f32 - self.pan_x) * (1.0 - ratio);
+        self.pan_y += (anchor_y - center_y as f32 - self.pan_y) * (1.0 - ratio);
+        self.zoom = new_zoom;
+        if self.zoom <= 1.0 {
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+        }
+        self.clamp_pan();
         self.invalidate();
+    }
+
+    fn clamp_pan(&mut self) {
+        let Some(frame) = self.active_frame.as_ref() else {
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            return;
+        };
+        let (area_width, area_height, _, _) = self.viewport_metrics();
+        let fit = (area_width as f32 / frame.width as f32)
+            .min(area_height as f32 / frame.height as f32)
+            .max(0.001);
+        let scaled_width = frame.width as f32 * fit * self.zoom;
+        let scaled_height = frame.height as f32 * fit * self.zoom;
+        let max_x = ((scaled_width - area_width as f32) / 2.0).max(0.0);
+        let max_y = ((scaled_height - area_height as f32) / 2.0).max(0.0);
+        self.pan_x = self.pan_x.clamp(-max_x, max_x);
+        self.pan_y = self.pan_y.clamp(-max_y, max_y);
+    }
+
+    fn begin_pan(&mut self, x: i32, y: i32) -> bool {
+        if self.zoom <= 1.0 || self.active_frame.is_none() {
+            return false;
+        }
+        self.dragging = Some(PanDrag {
+            start_x: x,
+            start_y: y,
+            pan_x: self.pan_x,
+            pan_y: self.pan_y,
+        });
+        true
+    }
+
+    fn pan_to(&mut self, x: i32, y: i32) {
+        let Some(drag) = self.dragging.as_ref() else {
+            return;
+        };
+        self.pan_x = drag.pan_x + (x - drag.start_x) as f32;
+        self.pan_y = drag.pan_y + (y - drag.start_y) as f32;
+        self.clamp_pan();
+        self.invalidate();
+    }
+
+    fn end_pan(&mut self) {
+        self.dragging = None;
+    }
+
+    fn fit_to_window(&mut self) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.invalidate();
+    }
+
+    fn can_go_previous(&self) -> bool {
+        self.index > 0
+    }
+
+    fn can_go_next(&self) -> bool {
+        self.index + 1 < self.files.len()
     }
 
     fn update_title(&self) {
@@ -211,32 +373,6 @@ impl AppState {
         let wide = wide_z(&title);
         unsafe {
             SetWindowTextW(self.hwnd, wide.as_ptr());
-        }
-    }
-
-    fn status_line(&self) -> String {
-        if let Some(frame) = &self.active_frame {
-            let current = if self.status.starts_with("Preview") {
-                "Preview"
-            } else {
-                "Ready"
-            };
-            let position = if self.files.is_empty() {
-                "0 / 0".to_owned()
-            } else {
-                format!("{} / {}", self.index + 1, self.files.len())
-            };
-            format!(
-                "{current}  ·  {} × {}  ·  {position}  ·  {:.0}%  |  ←/→ browse   +/− zoom   O open   Home fit",
-                frame.source_width,
-                frame.source_height,
-                self.zoom * 100.0
-            )
-        } else {
-            format!(
-                "{}  |  ←/→ browse   +/− zoom   O open",
-                self.status
-            )
         }
     }
 
@@ -296,6 +432,7 @@ pub fn run() -> Result<(), String> {
     app.set_window(hwnd);
 
     unsafe {
+        set_dark_window_theme(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
     }
@@ -319,6 +456,23 @@ pub fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+unsafe fn set_dark_window_theme(hwnd: HWND) {
+    let dark_mode = 1i32;
+    DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+        (&dark_mode as *const i32).cast::<c_void>(),
+        size_of::<i32>() as u32,
+    );
+    let rounded_corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+        (&rounded_corners as *const i32).cast::<c_void>(),
+        size_of::<i32>() as u32,
+    );
 }
 
 unsafe extern "system" fn window_proc(
@@ -345,35 +499,181 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_SIZE => {
+            if !state_ptr.is_null() {
+                (*state_ptr).clamp_pan();
+            }
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_LBUTTONDOWN if !state_ptr.is_null() => {
+            let (x, y) = point_from_lparam(lparam);
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let width = client.right - client.left;
+            let height = client.bottom - client.top;
+            let (should_capture, start_tracking) = {
+                let state = &mut *state_ptr;
+                state.mouse_inside = true;
+                state.mouse_x = x;
+                state.mouse_y = y;
+                let hit = state
+                    .active_frame
+                    .as_ref()
+                    .and_then(|_| navigation_action_at(width, height, x, y));
+                let should_capture = if let Some(action) = hit {
+                    let enabled = match action {
+                        NavigationAction::Previous => state.can_go_previous(),
+                        NavigationAction::Next => state.can_go_next(),
+                    };
+                    state.pressed_navigation = enabled.then_some(action);
+                    enabled
+                } else {
+                    state.pressed_navigation = None;
+                    state.begin_pan(x, y)
+                };
+                let start_tracking = !state.mouse_tracking;
+                state.mouse_tracking = true;
+                (should_capture, start_tracking)
+            };
+            (*state_ptr).invalidate();
+            if start_tracking {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tracking) == 0 {
+                    (*state_ptr).mouse_tracking = false;
+                }
+            }
+            if should_capture {
+                SetCapture(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP if !state_ptr.is_null() => {
+            let (x, y) = point_from_lparam(lparam);
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let width = client.right - client.left;
+            let height = client.bottom - client.top;
+            let (release_capture, action) = {
+                let state = &mut *state_ptr;
+                if state.dragging.is_some() {
+                    state.end_pan();
+                    (true, None)
+                } else if let Some(pressed) = state.pressed_navigation.take() {
+                    let released = navigation_action_at(width, height, x, y);
+                    (true, (released == Some(pressed)).then_some(pressed))
+                } else {
+                    (false, None)
+                }
+            };
+            if release_capture {
+                ReleaseCapture();
+            }
+            if let Some(action) = action {
+                match action {
+                    NavigationAction::Previous => (*state_ptr).navigate(-1),
+                    NavigationAction::Next => (*state_ptr).navigate(1),
+                }
+            }
+            0
+        }
         WM_KEYDOWN if !state_ptr.is_null() => {
-            let state = &mut *state_ptr;
             match wparam as u16 {
-                VK_LEFT => state.navigate(-1),
-                VK_RIGHT => state.navigate(1),
+                VK_LEFT => (*state_ptr).navigate(-1),
+                VK_RIGHT => (*state_ptr).navigate(1),
                 value if value == b'O' as u16 => {
                     let paths = open_dialog(hwnd);
-                    state.open_selection(paths);
+                    (*state_ptr).open_selection(paths);
                 }
-                VK_ADD | VK_OEM_PLUS => state.zoom_by(1.2),
-                VK_SUBTRACT | VK_OEM_MINUS => state.zoom_by(1.0 / 1.2),
-                VK_HOME => {
-                    state.zoom = 1.0;
-                    state.invalidate();
-                }
+                VK_ADD | VK_OEM_PLUS => (*state_ptr).zoom_by(1.2),
+                VK_SUBTRACT | VK_OEM_MINUS => (*state_ptr).zoom_by(1.0 / 1.2),
+                VK_HOME => (*state_ptr).fit_to_window(),
                 _ => return DefWindowProcW(hwnd, message, wparam, lparam),
             }
             0
         }
+        WM_MOUSEMOVE if !state_ptr.is_null() => {
+            let (x, y) = point_from_lparam(lparam);
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let width = client.right - client.left;
+            let height = client.bottom - client.top;
+            let inside = x >= 0 && x < width && y >= 0 && y < height;
+            let (start_tracking, redraw, dragging) = {
+                let state = &mut *state_ptr;
+                let old_action = if state.mouse_inside {
+                    navigation_action_at(width, height, state.mouse_x, state.mouse_y)
+                } else {
+                    None
+                };
+                let new_action = if inside {
+                    navigation_action_at(width, height, x, y)
+                } else {
+                    None
+                };
+                let redraw = state.mouse_inside != inside || old_action != new_action;
+                state.mouse_inside = inside;
+                state.mouse_x = x;
+                state.mouse_y = y;
+                let start_tracking = inside && !state.mouse_tracking;
+                if start_tracking {
+                    state.mouse_tracking = true;
+                } else if !inside {
+                    state.mouse_tracking = false;
+                }
+                (start_tracking, redraw, state.dragging.is_some())
+            };
+            if start_tracking {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tracking) == 0 {
+                    (*state_ptr).mouse_tracking = false;
+                }
+            }
+            if redraw {
+                (*state_ptr).invalidate();
+            }
+            if dragging {
+                (*state_ptr).pan_to(x, y);
+            }
+            0
+        }
+        WM_MOUSELEAVE if !state_ptr.is_null() => {
+            let state = &mut *state_ptr;
+            let redraw = state.mouse_inside;
+            state.mouse_inside = false;
+            state.mouse_tracking = false;
+            if redraw {
+                state.invalidate();
+            }
+            0
+        }
+        WM_CAPTURECHANGED if !state_ptr.is_null() => {
+            (*state_ptr).end_pan();
+            (*state_ptr).pressed_navigation = None;
+            0
+        }
         WM_MOUSEWHEEL if !state_ptr.is_null() => {
             let delta = ((wparam >> 16) as u16) as i16;
+            let (screen_x, screen_y) = point_from_lparam(lparam);
+            let mut point = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            ScreenToClient(hwnd, &mut point);
             let state = &mut *state_ptr;
             if delta > 0 {
-                state.zoom_by(1.15);
+                state.zoom_at(1.15, point.x, point.y);
             } else if delta < 0 {
-                state.zoom_by(1.0 / 1.15);
+                state.zoom_at(1.0 / 1.15, point.x, point.y);
             }
             0
         }
@@ -396,7 +696,109 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+fn navigation_button_rect(width: i32, height: i32, action: NavigationAction) -> RECT {
+    let width = width.max(0);
+    let height = height.max(0);
+    let horizontal_space = ((width - NAV_EDGE_INSET * 2).max(0)) / 2;
+    let size = NAV_BUTTON_SIZE.min(horizontal_space).min(height);
+    let left = match action {
+        NavigationAction::Previous => NAV_EDGE_INSET,
+        NavigationAction::Next => width - NAV_EDGE_INSET - size,
+    };
+    let top = (height - size) / 2;
+    RECT {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    }
+}
+
+fn navigation_action_at(width: i32, height: i32, x: i32, y: i32) -> Option<NavigationAction> {
+    [NavigationAction::Previous, NavigationAction::Next]
+        .into_iter()
+        .find(|action| {
+            let rect = navigation_button_rect(width, height, *action);
+            x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+        })
+}
+
+fn files_for_single_selection(selected: PathBuf) -> (Vec<PathBuf>, usize) {
+    let mut files = Vec::new();
+    if let Some(parent) = selected.parent() {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if files.len() >= MAX_DIRECTORY_NAVIGATION_ITEMS {
+                    break;
+                }
+                if !entry.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let path = entry.path();
+                if is_supported_image(&path) {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    if !files.iter().any(|path| path == &selected) {
+        files.push(selected.clone());
+    }
+    files.sort_by(|left, right| {
+        let left_name = left
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let right_name = right
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        left_name.cmp(&right_name).then_with(|| left.cmp(right))
+    });
+    let index = files.iter().position(|path| path == &selected).unwrap_or(0);
+    (files, index)
+}
+
+fn is_supported_image(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    if ["jpg", "jpeg", "png", "webp", "bmp", "qoi"]
+        .iter()
+        .any(|item| extension.eq_ignore_ascii_case(item))
+    {
+        return true;
+    }
+    #[cfg(feature = "avif")]
+    if extension.eq_ignore_ascii_case("avif") {
+        return true;
+    }
+    #[cfg(feature = "heic")]
+    if extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif") {
+        return true;
+    }
+    #[cfg(feature = "raw")]
+    if [
+        "3fr", "arw", "cr2", "cr3", "dcr", "dng", "erf", "fff", "iiq", "kdc", "mef",
+        "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "srw", "x3f",
+    ]
+    .iter()
+    .any(|item| extension.eq_ignore_ascii_case(item))
+    {
+        return true;
+    }
+    false
+}
+
+fn point_from_lparam(value: LPARAM) -> (i32, i32) {
+    let packed = value as u32;
+    let x = (packed as u16) as i16 as i32;
+    let y = ((packed >> 16) as u16) as i16 as i32;
+    (x, y)
+}
+
 fn open_dialog(hwnd: HWND) -> Vec<PathBuf> {
+    #[allow(unused_mut)]
     let mut patterns = vec![
         "*.jpg", "*.jpeg", "*.png", "*.webp", "*.bmp", "*.qoi",
     ];
@@ -445,14 +847,50 @@ fn open_dialog(hwnd: HWND) -> Vec<PathBuf> {
 unsafe fn paint(hwnd: HWND, app: &AppState) {
     let mut paint: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hwnd, &mut paint);
-    if dc.is_null() {
-        return;
-    }
     let mut client: RECT = zeroed();
-    GetClientRect(hwnd, &mut client);
+    if !dc.is_null() {
+        GetClientRect(hwnd, &mut client);
+    }
+
+    if !dc.is_null() {
+        let width = client.right - client.left;
+        let height = client.bottom - client.top;
+        let pixel_count = u64::try_from(width.max(0)).unwrap_or(0)
+            * u64::try_from(height.max(0)).unwrap_or(0);
+
+        if width > 0 && height > 0 && pixel_count <= MAX_BACKBUFFER_PIXELS {
+            let memory_dc = CreateCompatibleDC(dc);
+            if !memory_dc.is_null() {
+                let bitmap = CreateCompatibleBitmap(dc, width, height);
+                if !bitmap.is_null() {
+                    let previous = SelectObject(memory_dc, bitmap as HGDIOBJ);
+                    if !previous.is_null() && previous as isize != -1 {
+                        paint_scene(memory_dc, app, &client);
+                        let copied = BitBlt(dc, 0, 0, width, height, memory_dc, 0, 0, SRCCOPY);
+                        SelectObject(memory_dc, previous);
+                        DeleteObject(bitmap as HGDIOBJ);
+                        if copied != 0 {
+                            DeleteDC(memory_dc);
+                            EndPaint(hwnd, &paint);
+                            return;
+                        }
+                    } else {
+                        DeleteObject(bitmap as HGDIOBJ);
+                    }
+                }
+                DeleteDC(memory_dc);
+            }
+        }
+
+        paint_scene(dc, app, &client);
+    }
+    EndPaint(hwnd, &paint);
+}
+
+unsafe fn paint_scene(dc: HDC, app: &AppState, client: &RECT) {
     fill_rect(
         dc,
-        &client,
+        client,
         rgb(
             CANVAS_BACKGROUND_RGB[0],
             CANVAS_BACKGROUND_RGB[1],
@@ -462,35 +900,117 @@ unsafe fn paint(hwnd: HWND, app: &AppState) {
     SetBkMode(dc, TRANSPARENT as i32);
 
     let area_width = (client.right - client.left).max(1);
-    let area_height = (client.bottom - client.top - STATUS_BAR_HEIGHT).max(1);
+    let area_height = (client.bottom - client.top).max(1);
     if let Some(frame) = &app.active_frame {
-        draw_frame(dc, frame, app.zoom, client.left, client.top, area_width, area_height);
+        draw_frame(
+            dc,
+            frame,
+            app.zoom,
+            app.pan_x,
+            app.pan_y,
+            client.left,
+            client.top,
+            area_width,
+            area_height,
+        );
+        if app.mouse_inside {
+            draw_navigation_controls(dc, app, area_width, area_height);
+        }
     } else {
         let hint = if app.status == "Press O to open images" {
-            "Press O or choose a photo in the Open dialog"
+            "Press O to open photos"
         } else {
             app.status.as_str()
         };
-        SetTextColor(dc, rgb(205, 209, 220));
+        SetTextColor(dc, rgb(218, 221, 228));
         draw_centered_text(dc, hint, client.left, client.top, area_width, area_height);
     }
+}
 
-    let status_rect = RECT {
-        left: client.left,
-        top: client.bottom - STATUS_BAR_HEIGHT,
-        right: client.right,
-        bottom: client.bottom,
+unsafe fn draw_navigation_controls(dc: HDC, app: &AppState, width: i32, height: i32) {
+    for action in [NavigationAction::Previous, NavigationAction::Next] {
+        let enabled = match action {
+            NavigationAction::Previous => app.can_go_previous(),
+            NavigationAction::Next => app.can_go_next(),
+        };
+        let hovered = navigation_action_at(width, height, app.mouse_x, app.mouse_y) == Some(action);
+        let rect = navigation_button_rect(width, height, action);
+        draw_navigation_button(dc, &rect, action, enabled, hovered);
+    }
+}
+
+unsafe fn draw_navigation_button(
+    dc: HDC,
+    rect: &RECT,
+    action: NavigationAction,
+    enabled: bool,
+    hovered: bool,
+) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let fill = if !enabled {
+        rgb(29, 31, 36)
+    } else if hovered {
+        rgb(61, 64, 72)
+    } else {
+        rgb(39, 42, 48)
     };
-    fill_rect(dc, &status_rect, rgb(37, 40, 48));
-    SetTextColor(dc, rgb(226, 229, 236));
-    draw_text(dc, client.left + 14, client.bottom - 27, &app.status_line());
-    EndPaint(hwnd, &paint);
+    let border = if !enabled {
+        rgb(48, 51, 58)
+    } else if hovered {
+        rgb(99, 103, 113)
+    } else {
+        rgb(70, 74, 83)
+    };
+    let arrow = if enabled {
+        rgb(232, 234, 239)
+    } else {
+        rgb(102, 106, 115)
+    };
+    let brush = CreateSolidBrush(fill);
+    let border_pen = CreatePen(PS_SOLID, 1, border);
+    let arrow_pen = CreatePen(PS_SOLID, 2, arrow);
+    if brush.is_null() || border_pen.is_null() || arrow_pen.is_null() {
+        if !brush.is_null() {
+            DeleteObject(brush as HGDIOBJ);
+        }
+        if !border_pen.is_null() {
+            DeleteObject(border_pen as HGDIOBJ);
+        }
+        if !arrow_pen.is_null() {
+            DeleteObject(arrow_pen as HGDIOBJ);
+        }
+        return;
+    }
+
+    let previous_brush = SelectObject(dc, brush as HGDIOBJ);
+    let previous_pen = SelectObject(dc, border_pen as HGDIOBJ);
+    Ellipse(dc, rect.left, rect.top, rect.right, rect.bottom);
+    let old_arrow_pen = SelectObject(dc, arrow_pen as HGDIOBJ);
+    let center_x = (rect.left + rect.right) / 2;
+    let center_y = (rect.top + rect.bottom) / 2;
+    let (start_x, end_x) = match action {
+        NavigationAction::Previous => (center_x + 5, center_x - 5),
+        NavigationAction::Next => (center_x - 5, center_x + 5),
+    };
+    MoveToEx(dc, start_x, center_y - 9, null_mut());
+    LineTo(dc, end_x, center_y);
+    LineTo(dc, start_x, center_y + 9);
+    SelectObject(dc, old_arrow_pen);
+    SelectObject(dc, previous_pen);
+    SelectObject(dc, previous_brush);
+    DeleteObject(arrow_pen as HGDIOBJ);
+    DeleteObject(border_pen as HGDIOBJ);
+    DeleteObject(brush as HGDIOBJ);
 }
 
 unsafe fn draw_frame(
     dc: HDC,
     frame: &Frame,
     zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
     area_left: i32,
     area_top: i32,
     area_width: i32,
@@ -505,8 +1025,12 @@ unsafe fn draw_frame(
     let scale = fit * zoom;
     let draw_width = (frame.width as f32 * scale).round().max(1.0) as i32;
     let draw_height = (frame.height as f32 * scale).round().max(1.0) as i32;
-    let image_left = area_left + (area_width - draw_width) / 2;
-    let image_top = area_top + (area_height - draw_height) / 2;
+    let max_pan_x = ((draw_width - area_width).max(0) as f32) / 2.0;
+    let max_pan_y = ((draw_height - area_height).max(0) as f32) / 2.0;
+    let pan_x = pan_x.clamp(-max_pan_x, max_pan_x).round() as i32;
+    let pan_y = pan_y.clamp(-max_pan_y, max_pan_y).round() as i32;
+    let image_left = area_left + (area_width - draw_width) / 2 + pan_x;
+    let image_top = area_top + (area_height - draw_height) / 2 + pan_y;
 
     // Use high-quality GDI resampling so fitting or zooming does not leave photos jagged.
     SetStretchBltMode(dc, HALFTONE);
@@ -597,4 +1121,50 @@ fn file_name(path: &Path) -> String {
 
 fn wide_z(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn single_photo_opens_folder_neighbors_in_sorted_supported_order() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "photolite-navigation-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+
+        let first = directory.join("01-first.JPG");
+        let selected = directory.join("02-selected.png");
+        fs::write(&first, b"placeholder").unwrap();
+        fs::write(&selected, b"placeholder").unwrap();
+        fs::write(directory.join("notes.txt"), b"not an image").unwrap();
+
+        let (files, index) = files_for_single_selection(selected.clone());
+        assert_eq!(files, vec![first, selected]);
+        assert_eq!(index, 1);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn side_navigation_buttons_hit_test_and_stay_separated() {
+        for (width, height) in [(1080, 720), (480, 480), (320, 280)] {
+            for action in [NavigationAction::Previous, NavigationAction::Next] {
+                let rect = navigation_button_rect(width, height, action);
+                let x = (rect.left + rect.right) / 2;
+                let y = (rect.top + rect.bottom) / 2;
+                assert_eq!(navigation_action_at(width, height, x, y), Some(action));
+            }
+            let previous = navigation_button_rect(width, height, NavigationAction::Previous);
+            let next = navigation_button_rect(width, height, NavigationAction::Next);
+            assert!(previous.right <= next.left);
+            assert_eq!(navigation_action_at(width, height, width / 2, height / 2), None);
+        }
+    }
 }
