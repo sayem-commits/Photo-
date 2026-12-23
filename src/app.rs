@@ -12,8 +12,9 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
         BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HDC, HGDIOBJ,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT, RGBQUAD, SRCCOPY,
-        StretchDIBits, SetBkMode, SetTextColor, TextOutW, TRANSPARENT,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, InvalidateRect, PAINTSTRUCT,
+        RGBQUAD, SRCCOPY, StretchDIBits, SetBkMode, SetTextColor, TextOutW, TRANSPARENT,
+        UpdateWindow,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -24,8 +25,8 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-            GetWindowLongPtrW, InvalidateRect, LoadCursorW, PostQuitMessage, RegisterClassW,
-            SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, UpdateWindow,
+            GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+            SetWindowTextW, ShowWindow, TranslateMessage,
             WNDCLASSW, CREATESTRUCTW, MSG, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
             IDC_ARROW, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEWHEEL,
             WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,

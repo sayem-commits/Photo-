@@ -23,10 +23,58 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Run decoder and open-selection smoke tests
-        run: cargo test --lib --target x86_64-pc-windows-msvc --no-default-features
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "photolite-cargo-test.log"
+          cargo test --lib --target x86_64-pc-windows-msvc --no-default-features *> $log
+          $exitCode = $LASTEXITCODE
+          Get-Content -Path $log
+
+          if ($exitCode -ne 0) {
+            $tail = @(Get-Content -Path $log | Select-Object -Last 100)
+            @(
+              "## Cargo smoke-test failure (last 100 lines)"
+              '```text'
+              $tail
+              '```'
+            ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+            $diagnostics = $tail -join "`n"
+            if ($diagnostics.Length -gt 12000) {
+              $diagnostics = $diagnostics.Substring($diagnostics.Length - 12000)
+            }
+            $diagnostics = $diagnostics.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=CargoTestDiagnostics::$diagnostics"
+          }
+
+          exit $exitCode
 
       - name: Build the tiny default-feature viewer
-        run: cargo build --release --target x86_64-pc-windows-msvc --no-default-features
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "photolite-release-build.log"
+          cargo build --release --target x86_64-pc-windows-msvc --no-default-features *> $log
+          $exitCode = $LASTEXITCODE
+          Get-Content -Path $log
+
+          if ($exitCode -ne 0) {
+            $tail = @(Get-Content -Path $log | Select-Object -Last 100)
+            @(
+              "## Cargo release-build failure (last 100 lines)"
+              '```text'
+              $tail
+              '```'
+            ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+            $diagnostics = $tail -join "`n"
+            if ($diagnostics.Length -gt 12000) {
+              $diagnostics = $diagnostics.Substring($diagnostics.Length - 12000)
+            }
+            $diagnostics = $diagnostics.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=CargoBuildDiagnostics::$diagnostics"
+          }
+
+          exit $exitCode
 
       - name: Report exact executable size and enforce the 5 MB limit
         id: exe-size
@@ -53,8 +101,29 @@ jobs:
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (!(Test-Path $iscc)) { throw "Inno Setup compiler not found at $iscc" }
           New-Item -ItemType Directory -Force "target/installer" | Out-Null
-          & $iscc "installers/PhotoLite.iss"
-          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+          $log = Join-Path $env:RUNNER_TEMP "photolite-installer-build.log"
+          & $iscc "installers/PhotoLite.iss" *> $log
+          $exitCode = $LASTEXITCODE
+          Get-Content -Path $log
+
+          if ($exitCode -ne 0) {
+            $tail = @(Get-Content -Path $log | Select-Object -Last 100)
+            @(
+              "## Inno Setup failure (last 100 lines)"
+              '```text'
+              $tail
+              '```'
+            ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+            $diagnostics = $tail -join "`n"
+            if ($diagnostics.Length -gt 12000) {
+              $diagnostics = $diagnostics.Substring($diagnostics.Length - 12000)
+            }
+            $diagnostics = $diagnostics.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=InnoSetupDiagnostics::$diagnostics"
+          }
+
+          exit $exitCode
 
       - name: Upload the installable package
         uses: actions/upload-artifact@v4

@@ -22,7 +22,7 @@ UninstallDisplayIcon={app}\{#AppExe}
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
-Name: "default-settings"; Description: "Open Windows Default apps so you can choose PhotoLite as your photo viewer"; Flags: checkedonce
+Name: "default_settings"; Description: "Open Windows Default apps so you can choose PhotoLite as your photo viewer"; Flags: checkedonce
 
 [Files]
 Source: "..\target\x86_64-pc-windows-msvc\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -66,4 +66,4 @@ Root: HKCU; Subkey: "Software\Classes\.bmp\OpenWithProgids"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\.qoi\OpenWithProgids"; ValueType: string; ValueName: "PhotoLite.Image"; ValueData: ""; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{sys}\explorer.exe"; Parameters: "ms-settings:defaultapps"; Description: "Choose PhotoLite in Windows Default apps"; Flags: postinstall shellexec skipifsilent; Tasks: default-settings
+Filename: "{sys}\explorer.exe"; Parameters: "ms-settings:defaultapps"; Description: "Choose PhotoLite in Windows Default apps"; Flags: postinstall shellexec skipifsilent; Tasks: default_settings

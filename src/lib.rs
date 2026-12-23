@@ -127,7 +127,11 @@ where
     check_input_file(path)?;
     let (raster, source_width, source_height) = decode_bounded_raster(path)?;
 
-    let preview = raster.thumbnail(PREVIEW_SIDE, PREVIEW_SIDE);
+    let preview = if needs_downscale(&raster, PREVIEW_SIDE) {
+        raster.thumbnail(PREVIEW_SIDE, PREVIEW_SIDE)
+    } else {
+        raster.clone()
+    };
     on_preview(Frame::from_dynamic(preview, source_width, source_height));
 
     Ok(Frame::from_dynamic(raster, source_width, source_height))
@@ -169,11 +173,11 @@ fn decode_bounded_raster(path: &Path) -> Result<(DynamicImage, u32, u32), String
         .map_err(|error| format!("{}: {error}", path.display()))?
         .with_guessed_format()
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    reader.limits(Limits {
-        max_image_width: Some(MAX_SOURCE_DIMENSION),
-        max_image_height: Some(MAX_SOURCE_DIMENSION),
-        max_alloc: Some(MAX_DECODE_ALLOCATION),
-    });
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
+    limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOCATION);
+    reader.limits(limits);
 
     let mut decoder = reader
         .into_decoder()
@@ -198,8 +202,11 @@ fn decode_bounded_raster(path: &Path) -> Result<(DynamicImage, u32, u32), String
         .map_err(|error| format!("{}: {error}", path.display()))?;
     // Reduce first, then orient: quarter turns only copy the bounded raster,
     // never the full 4K/8K decoder output.
-    let mut raster = source.thumbnail(MAX_RASTER_SIDE, MAX_RASTER_SIDE);
-    drop(source);
+    let mut raster = if needs_downscale(&source, MAX_RASTER_SIDE) {
+        source.thumbnail(MAX_RASTER_SIDE, MAX_RASTER_SIDE)
+    } else {
+        source
+    };
     raster.apply_orientation(orientation);
     Ok((raster, source_width, source_height))
 }
@@ -238,6 +245,10 @@ fn is_extension(path: &Path, extensions: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+fn needs_downscale(image: &DynamicImage, max_side: u32) -> bool {
+    image.width().max(image.height()) > max_side
+}
+
 #[cfg(feature = "heic")]
 fn decode_heic(path: &Path) -> Result<(DynamicImage, u32, u32), String> {
     use image::{ImageBuffer, Rgba};
@@ -264,7 +275,12 @@ fn decode_heic(path: &Path) -> Result<(DynamicImage, u32, u32), String> {
     let rgba = decoded.to_rgba8();
     let buffer = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba)
         .ok_or_else(|| "HEIF decoder returned an invalid pixel buffer".to_owned())?;
-    let raster = DynamicImage::ImageRgba8(buffer).thumbnail(MAX_RASTER_SIDE, MAX_RASTER_SIDE);
+    let image = DynamicImage::ImageRgba8(buffer);
+    let raster = if needs_downscale(&image, MAX_RASTER_SIDE) {
+        image.thumbnail(MAX_RASTER_SIDE, MAX_RASTER_SIDE)
+    } else {
+        image
+    };
     Ok((raster, metadata.width, metadata.height))
 }
 
@@ -608,7 +624,12 @@ mod tests {
         let dir = temp_dir("unicode");
         let path = dir.join("测试-ছবি-🖼.png");
         write_png(&path, [24, 120, 220, 255]);
-        let frame = decode_path(&path).unwrap();
+        let mut preview_dimensions = None;
+        let frame = decode_path_with_preview(&path, |preview| {
+            preview_dimensions = Some((preview.width, preview.height));
+        })
+        .unwrap();
+        assert_eq!(preview_dimensions, Some((12, 8)));
         assert_eq!((frame.source_width, frame.source_height), (12, 8));
         assert_eq!((frame.width, frame.height), (12, 8));
         let _ = fs::remove_dir_all(dir);
