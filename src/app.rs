@@ -39,7 +39,8 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-            GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+            GetWindowLongPtrW, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
+            SetWindowLongPtrW,
             SetWindowTextW, ShowWindow, TranslateMessage, WNDCLASSW,
             CREATESTRUCTW, MSG, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW,
             SW_SHOW, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
@@ -421,7 +422,7 @@ pub fn run() -> Result<(), String> {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: instance,
-        hIcon: null_mut(),
+        hIcon: unsafe { LoadIconW(instance, 1 as *const u16) },
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         hbrBackground: null_mut(),
         lpszMenuName: null(),

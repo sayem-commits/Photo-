@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.88"
 description = "A tiny, native Windows photo viewer"
 license = "MIT"
+build = "build.rs"
 
 [lib]
 name = "photolite"
@@ -22,6 +23,9 @@ avif = ["image/avif-native"]
 heic = ["dep:heif-oxide"]
 # Camera-RAW decoding. Optional due to its camera tables and extra dependencies.
 raw = ["dep:rawloader"]
+
+[build-dependencies]
+winres = "=0.1.11"
 
 [dependencies]
 image = { version = "=0.25.8", default-features = false, features = ["bmp", "jpeg", "png", "qoi", "webp"] }
