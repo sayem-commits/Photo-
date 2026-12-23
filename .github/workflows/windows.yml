@@ -22,11 +22,11 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Run decoder and open-selection smoke tests
+      - name: Run viewer and decoder smoke tests
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP "photolite-cargo-test.log"
-          cargo test --lib --target x86_64-pc-windows-msvc --no-default-features *> $log
+          cargo test --target x86_64-pc-windows-msvc --no-default-features *> $log
           $exitCode = $LASTEXITCODE
           Get-Content -Path $log
 
