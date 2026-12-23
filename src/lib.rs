@@ -20,6 +20,8 @@ pub const MAX_RASTER_SIDE: u32 = 2048;
 pub const TILE_SIDE: u32 = 512;
 pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_CACHE_ENTRIES: usize = 8;
+/// Neutral canvas color used when compositing alpha-bearing images for GDI.
+pub const CANVAS_BACKGROUND_RGB: [u8; 3] = [22, 24, 29];
 
 const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DECODE_ALLOCATION: u64 = 256 * 1024 * 1024;
@@ -84,8 +86,21 @@ impl Frame {
                     let first = row as usize * stride + x as usize * 4;
                     let last = first + tile_width as usize * 4;
                     for pixel in rgba[first..last].chunks_exact(4) {
-                        // GDI's 32-bit BI_RGB layout is B, G, R, unused.
-                        pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+                        // GDI's 32-bit BI_RGB layout is B, G, R, unused. Composite
+                        // transparency against the same neutral background the window uses.
+                        let alpha = u32::from(pixel[3]);
+                        let blend = |foreground: u8, background: u8| {
+                            ((u32::from(foreground) * alpha
+                                + u32::from(background) * (255 - alpha)
+                                + 127)
+                                / 255) as u8
+                        };
+                        pixels.extend_from_slice(&[
+                            blend(pixel[2], CANVAS_BACKGROUND_RGB[2]),
+                            blend(pixel[1], CANVAS_BACKGROUND_RGB[1]),
+                            blend(pixel[0], CANVAS_BACKGROUND_RGB[0]),
+                            255,
+                        ]);
                     }
                 }
 
@@ -583,6 +598,25 @@ mod tests {
             tiles: Vec::new(),
             byte_len: size,
         })
+    }
+
+    #[test]
+    fn rgba_pixels_keep_natural_channels_and_composite_transparency() {
+        let frame = Frame::from_rgba(
+            3,
+            1,
+            3,
+            1,
+            vec![
+                24, 120, 220, 255, // opaque blue-toned pixel
+                255, 0, 0, 128,    // translucent red over the canvas
+                255, 255, 255, 0,  // transparent white becomes the canvas color
+            ],
+        );
+        assert_eq!(
+            frame.tiles[0].pixels,
+            vec![220, 120, 24, 255, 14, 12, 139, 255, 29, 24, 22, 255]
+        );
     }
 
     #[test]

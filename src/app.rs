@@ -1,5 +1,7 @@
 use crate::worker::{DecodeWorkers, WorkerEvent, WM_DECODE_WAKE};
-use photolite::{normalize_selection, paths_from_multisz, BoundedLru, Frame};
+use photolite::{
+    normalize_selection, paths_from_multisz, BoundedLru, Frame, CANVAS_BACKGROUND_RGB,
+};
 use std::{
     collections::HashSet,
     ffi::c_void,
@@ -13,8 +15,8 @@ use windows_sys::Win32::{
     Graphics::Gdi::{
         BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HDC, HGDIOBJ,
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, InvalidateRect, PAINTSTRUCT,
-        RGBQUAD, SRCCOPY, StretchDIBits, SetBkMode, SetTextColor, TextOutW, TRANSPARENT,
-        UpdateWindow,
+        RGBQUAD, SRCCOPY, StretchDIBits, SetBkMode, SetTextColor, SetBrushOrgEx,
+        SetStretchBltMode, TextOutW, TRANSPARENT, UpdateWindow, HALFTONE,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -448,7 +450,15 @@ unsafe fn paint(hwnd: HWND, app: &AppState) {
     }
     let mut client: RECT = zeroed();
     GetClientRect(hwnd, &mut client);
-    fill_rect(dc, &client, rgb(22, 24, 29));
+    fill_rect(
+        dc,
+        &client,
+        rgb(
+            CANVAS_BACKGROUND_RGB[0],
+            CANVAS_BACKGROUND_RGB[1],
+            CANVAS_BACKGROUND_RGB[2],
+        ),
+    );
     SetBkMode(dc, TRANSPARENT as i32);
 
     let area_width = (client.right - client.left).max(1);
@@ -497,6 +507,10 @@ unsafe fn draw_frame(
     let draw_height = (frame.height as f32 * scale).round().max(1.0) as i32;
     let image_left = area_left + (area_width - draw_width) / 2;
     let image_top = area_top + (area_height - draw_height) / 2;
+
+    // Use high-quality GDI resampling so fitting or zooming does not leave photos jagged.
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, null_mut());
 
     for tile in &frame.tiles {
         let left = image_left + (tile.x as f32 * scale).floor() as i32;
