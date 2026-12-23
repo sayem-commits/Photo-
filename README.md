@@ -1,1 +1,51 @@
-# Photo-
+# PhotoLite Viewer
+
+PhotoLite is a small, native Rust photo viewer for Windows 10 x64. It uses Win32/GDI for the UI instead of a browser or cross-platform UI framework, and keeps the default decoder set limited to JPEG, PNG, WebP, BMP, and QOI.
+
+## What it does
+
+- Opens one or many images from the command line, Explorer, or the multi-select **Open** dialog (`O`). Use **← / →** to browse the selection.
+- Shows a small fit-to-window preview first, then replaces it with a tiled display raster. Large images are reduced to a maximum 2048 px long edge and split into 512 px tiles; the full-resolution source is discarded after the reduced raster is made.
+- Applies EXIF orientation from JPEG metadata.
+- Decodes off the UI thread. Two bounded worker threads share a decode gate so two memory-heavy source decodes do not run at once. Results use a bounded 64 MiB / 8-entry LRU cache and a bounded work/result queue.
+- Keeps input handling bounded: files over 256 MiB, images over 100 megapixels, dimensions over 32,768 px, and decoded pixel buffers over 256 MiB are rejected. Codec-internal scratch memory can vary, so large decodes are serialized and never kept at full resolution in the cache.
+- Uses fit-to-window by default. **+ / −** or the mouse wheel zoom; **Home** resets fit.
+
+The UI appears before decoding begins, so startup is non-blocking. The `<1 s` cold-open goal is for typical local images and hardware; it is not a hard timing guarantee for unusually large, corrupt, slow-storage, or unsupported files. The viewer deliberately keeps a screen-sized raster rather than retaining a full 4K/8K bitmap.
+
+## Build
+
+Rust 1.88 or newer is required. On a Windows x64 developer prompt:
+
+```powershell
+cargo test --lib --no-default-features
+cargo build --release --no-default-features
+```
+
+The GitHub Actions workflow builds `x86_64-pc-windows-msvc`, runs the smoke tests, prints the exact stripped `.exe` size, and fails when the default release exceeds **5,000,000 bytes**. It also builds an Inno Setup installer and uploads both binaries as a workflow artifact. The release profile enables LTO, one codegen unit, `panic = "abort"`, stripping, and size optimization.
+
+Optional codecs are excluded from that default size gate:
+
+```powershell
+cargo build --release --features avif  # AV1/AVIF decoder
+cargo build --release --features heic  # pure-Rust HEIF/HEIC decoder
+cargo build --release --features raw   # camera RAW decoder
+```
+
+Those features increase binary size; `raw` also includes the optional `rawloader` dependency (LGPL-2.1). None is enabled by the Windows installer or included in the default binary.
+
+## Installer and default-app setup
+
+Download `PhotoLite-Setup-x64.exe` from the **PhotoLite-Windows-x64** Actions artifact. The installer is per-user, registers PhotoLite as an Open With / Windows photo-viewer candidate for the default formats, creates shortcuts, and offers to open **Settings → Default apps**.
+
+Windows 10 protects file associations with its `UserChoice` mechanism, so an installer cannot reliably or appropriately force itself to become the default viewer. To make PhotoLite your default, leave the installer’s Settings option selected and choose **PhotoLite Viewer** under **Photo viewer** in Windows Settings. The installer does not alter other default-app choices.
+
+To build the installer locally, build the default release first, install Inno Setup 6, then run:
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installers\PhotoLite.iss
+```
+
+## Smoke tests
+
+`cargo test --lib` covers corrupt-image handling, decoding a Unicode filename, ordered multi-file selection (including Unicode names), and both the entry and byte bounds of the LRU cache. The tests run in the Windows x64 workflow.
