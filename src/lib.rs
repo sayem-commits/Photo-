@@ -11,6 +11,7 @@ use image::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
+    io::BufReader,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,6 +26,9 @@ pub const CANVAS_BACKGROUND_RGB: [u8; 3] = [22, 24, 29];
 const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DECODE_ALLOCATION: u64 = 256 * 1024 * 1024;
 const MAX_SOURCE_DIMENSION: u32 = 32_768;
+// JPEG's native IDCT scales are 1/8, 1/4, 1/2, or full size. An 87.5%-of-cap
+// request lets near-screen-sized native outputs avoid an unnecessary full decode.
+const JPEG_SCALE_TARGET_SIDE: u16 = (MAX_RASTER_SIDE * 7 / 8) as u16;
 const MAX_SOURCE_PIXELS: u64 = 100_000_000;
 
 /// Screen-sized image data in top-down BGRA format for one GDI blit.
@@ -146,6 +150,12 @@ fn decode_bounded_raster(path: &Path) -> Result<(DynamicImage, u32, u32), String
         .map_err(|error| format!("{}: {error}", path.display()))?
         .with_guessed_format()
         .map_err(|error| format!("{}: {error}", path.display()))?;
+    if reader.format() == Some(image::ImageFormat::Jpeg) {
+        if let Some(decoded) = decode_scaled_jpeg(path) {
+            return Ok(decoded);
+        }
+    }
+
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
     limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
@@ -182,6 +192,70 @@ fn decode_bounded_raster(path: &Path) -> Result<(DynamicImage, u32, u32), String
     };
     raster.apply_orientation(orientation);
     Ok((raster, source_width, source_height))
+}
+
+/// Decode common sequential JPEGs with a reduced-resolution IDCT so large
+/// camera photos never need to be materialized at full size. Unsupported JPEG
+/// variants fall back to the existing bounded `image` decoder path.
+fn decode_scaled_jpeg(path: &Path) -> Option<(DynamicImage, u32, u32)> {
+    use image::{ImageBuffer, Luma, Rgb};
+    use jpeg_decoder::{CodingProcess, Decoder as JpegDecoder, PixelFormat};
+
+    let file = fs::File::open(path).ok()?;
+    let mut decoder = JpegDecoder::new(BufReader::new(file));
+    decoder.set_max_decoding_buffer_size(MAX_DECODE_ALLOCATION as usize);
+    decoder.read_info().ok()?;
+
+    let source_info = decoder.info()?;
+    // Progressive decoding retains full-resolution coefficient planes. Keep
+    // those images on the existing limits-checked decoder path instead.
+    if source_info.coding_process != CodingProcess::DctSequential
+        || !matches!(source_info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8)
+    {
+        return None;
+    }
+
+    let source_width = u32::from(source_info.width);
+    let source_height = u32::from(source_info.height);
+    check_dimensions(source_width, source_height).ok()?;
+    if source_width.max(source_height) <= MAX_RASTER_SIDE {
+        return None;
+    }
+
+    let (decode_width, decode_height) = decoder
+        .scale(JPEG_SCALE_TARGET_SIDE, JPEG_SCALE_TARGET_SIDE)
+        .ok()?;
+    let pixels = decoder.decode().ok()?;
+    let (decode_width, decode_height) = (u32::from(decode_width), u32::from(decode_height));
+
+    let mut raster = match source_info.pixel_format {
+        PixelFormat::RGB24 => DynamicImage::ImageRgb8(ImageBuffer::<Rgb<u8>, _>::from_raw(
+            decode_width,
+            decode_height,
+            pixels,
+        )?),
+        PixelFormat::L8 => DynamicImage::ImageLuma8(ImageBuffer::<Luma<u8>, _>::from_raw(
+            decode_width,
+            decode_height,
+            pixels,
+        )?),
+        PixelFormat::L16 | PixelFormat::CMYK32 => return None,
+    };
+
+    let orientation = decoder
+        .exif_data()
+        .and_then(Orientation::from_exif_chunk)
+        .unwrap_or(Orientation::NoTransforms);
+    let (source_width, source_height) =
+        oriented_dimensions(source_width, source_height, orientation);
+
+    // Reduced IDCT output can be slightly larger than the raster cap. Finish
+    // the resize here, before any preview or display frame is constructed.
+    if needs_downscale(&raster, MAX_RASTER_SIDE) {
+        raster = raster.thumbnail(MAX_RASTER_SIDE, MAX_RASTER_SIDE);
+    }
+    raster.apply_orientation(orientation);
+    Some((raster, source_width, source_height))
 }
 
 fn check_dimensions(width: u32, height: u32) -> Result<(), String> {
@@ -519,10 +593,10 @@ mod tests {
         image.save_with_format(path, image::ImageFormat::Png).unwrap();
     }
 
-    fn write_jpeg_with_orientation(path: &Path, orientation: u16) {
+    fn write_jpeg_with_orientation(path: &Path, width: u32, height: u32, orientation: u16) {
         use image::Rgb;
 
-        let image = ImageBuffer::<Rgb<u8>, _>::from_pixel(2, 4, Rgb([80, 130, 210]));
+        let image = ImageBuffer::<Rgb<u8>, _>::from_pixel(width, height, Rgb([80, 130, 210]));
         image.save_with_format(path, image::ImageFormat::Jpeg).unwrap();
         let original = fs::read(path).unwrap();
         assert_eq!(&original[..2], &[0xff, 0xd8]);
@@ -589,9 +663,23 @@ mod tests {
     fn jpeg_exif_orientation_is_applied_before_fit_sizing() {
         let dir = temp_dir("orientation");
         let path = dir.join("portrait.jpg");
-        write_jpeg_with_orientation(&path, 6);
+        write_jpeg_with_orientation(&path, 2, 4, 6);
         let frame = decode_path(&path).unwrap();
         assert_eq!((frame.source_width, frame.source_height), (4, 2));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn large_jpeg_uses_scaled_decode_and_keeps_exif_orientation() {
+        let dir = temp_dir("scaled-jpeg");
+        let path = dir.join("large-portrait.jpg");
+        write_jpeg_with_orientation(&path, 3600, 1800, 6);
+
+        let frame = decode_path(&path).unwrap();
+        assert_eq!((frame.source_width, frame.source_height), (1800, 3600));
+        // The fast JPEG path decodes at 1/2 resolution before rotating; a full
+        // decode followed by a 2048 px thumbnail would instead be 1024 x 2048.
+        assert_eq!((frame.width, frame.height), (900, 1800));
         let _ = fs::remove_dir_all(dir);
     }
 

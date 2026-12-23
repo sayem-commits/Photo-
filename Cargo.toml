@@ -29,6 +29,7 @@ winres = "=0.1.11"
 
 [dependencies]
 image = { version = "=0.25.8", default-features = false, features = ["bmp", "jpeg", "png", "qoi", "webp"] }
+jpeg-decoder = { version = "=0.3.1", default-features = false }
 heif-oxide = { version = "=0.4.0", optional = true }
 rawloader = { version = "=0.37.1", optional = true }
 
