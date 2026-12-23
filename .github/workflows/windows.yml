@@ -1,0 +1,66 @@
+name: Windows x64
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    name: Build, smoke-test, size-gate, and package
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust for x64 Windows
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run decoder and open-selection smoke tests
+        run: cargo test --lib --target x86_64-pc-windows-msvc --no-default-features
+
+      - name: Build the tiny default-feature viewer
+        run: cargo build --release --target x86_64-pc-windows-msvc --no-default-features
+
+      - name: Report exact executable size and enforce the 5 MB limit
+        id: exe-size
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target/x86_64-pc-windows-msvc/release/photolite.exe"
+          $bytes = [int64]$exe.Length
+          $mib = $bytes / 1MB
+          Write-Host ("photolite.exe: {0:N0} bytes ({1:N3} MiB)" -f $bytes, $mib)
+          "exe_size_bytes=$bytes" >> $env:GITHUB_OUTPUT
+          "## Release size gate" >> $env:GITHUB_STEP_SUMMARY
+          ('`photolite.exe`: **{0:N0} bytes** ({1:N3} MiB); limit: 5,000,000 bytes.' -f $bytes, $mib) >> $env:GITHUB_STEP_SUMMARY
+          if ($bytes -gt 5000000) {
+            throw "Stripped default release is $bytes bytes; maximum is 5,000,000 bytes."
+          }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build per-user installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { throw "Inno Setup compiler not found at $iscc" }
+          New-Item -ItemType Directory -Force "target/installer" | Out-Null
+          & $iscc "installers/PhotoLite.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+
+      - name: Upload the installable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoLite-Windows-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/photolite.exe
+            target/installer/PhotoLite-Setup-x64.exe
+          if-no-files-found: error
