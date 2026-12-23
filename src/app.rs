@@ -20,7 +20,7 @@ use windows_sys::Win32::{
         },
         Gdi::{
             BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
-            CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect, HDC, HGDIOBJ,
+            CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, HDC, HGDIOBJ,
             LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SelectObject, SetBkMode, SetBrushOrgEx,
             SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, UpdateWindow, HALFTONE,
             BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, InvalidateRect, RGBQUAD,
@@ -49,8 +49,8 @@ use windows_sys::Win32::{
     },
 };
 
-const NAV_BUTTON_SIZE: i32 = 54;
-const NAV_EDGE_INSET: i32 = 24;
+const NAV_BUTTON_SIZE: i32 = 64;
+const NAV_EDGE_INSET: i32 = 28;
 const MAX_BACKBUFFER_PIXELS: u64 = 16_000_000;
 const MAX_DIRECTORY_NAVIGATION_ITEMS: usize = 10_000;
 const CLASS_NAME: &str = "PhotoLite.NativeWindow";
@@ -75,6 +75,7 @@ struct AppState {
     cache: BoundedLru,
     files: Vec<PathBuf>,
     index: usize,
+    prefetch_direction: isize,
     next_job_id: u64,
     active_frame: Option<Arc<Frame>>,
     pending: HashSet<PathBuf>,
@@ -98,6 +99,7 @@ impl AppState {
             cache: BoundedLru::default(),
             files: Vec::new(),
             index: 0,
+            prefetch_direction: 1,
             next_job_id: 1,
             active_frame: None,
             pending: HashSet::new(),
@@ -131,6 +133,7 @@ impl AppState {
         };
         self.files = files;
         self.index = index;
+        self.prefetch_direction = 1;
         self.zoom = 1.0;
         self.pan_x = 0.0;
         self.pan_y = 0.0;
@@ -140,7 +143,8 @@ impl AppState {
     }
 
     fn load_current(&mut self) {
-        self.active_frame = None;
+        // Keep the last photo visible (and the hover arrows usable) until the
+        // requested preview is ready instead of flashing an empty canvas.
         self.zoom = self.zoom.clamp(0.1, 8.0);
         self.pan_x = 0.0;
         self.pan_y = 0.0;
@@ -152,6 +156,10 @@ impl AppState {
             self.invalidate();
             return;
         };
+
+        for obsolete in self.workers.cancel_obsolete(&path) {
+            self.pending.remove(&obsolete);
+        }
 
         if let Some(frame) = self.cache.get(&path) {
             self.active_frame = Some(frame);
@@ -165,34 +173,47 @@ impl AppState {
         self.status = format!("Opening {}…", file_name(&path));
         self.update_title();
         self.enqueue(path, true);
+        // Queue the likely neighbor immediately behind the current photo. A
+        // foreground navigation can promote it ahead of any stale prefetch.
+        self.schedule_neighbors();
         self.invalidate();
     }
 
     fn enqueue(&mut self, path: PathBuf, foreground: bool) {
-        if self.pending.contains(&path) || self.cache.get(&path).is_some() {
+        if self.pending.contains(&path) {
+            if foreground {
+                self.workers.promote(&path);
+            }
             return;
         }
+        if self.cache.get(&path).is_some() {
+            return;
+        }
+
         let id = self.next_job_id;
         self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
         self.pending.insert(path.clone());
-        if self.workers.request(id, path.clone(), foreground).is_err() {
-            self.pending.remove(&path);
-            if foreground {
-                self.status = "Decoder queue is full; press an arrow key to retry".to_owned();
+        match self.workers.request(id, path.clone(), foreground) {
+            Ok(Some(evicted)) => {
+                self.pending.remove(&evicted);
+            }
+            Ok(None) => {}
+            Err(()) => {
+                self.pending.remove(&path);
+                if foreground {
+                    self.status = "Decoder queue is full; press an arrow key to retry".to_owned();
+                }
             }
         }
     }
 
     fn schedule_neighbors(&mut self) {
-        let mut candidates = Vec::with_capacity(2);
-        if self.index > 0 {
-            candidates.push(self.files[self.index - 1].clone());
-        }
-        if self.index + 1 < self.files.len() {
-            candidates.push(self.files[self.index + 1].clone());
-        }
-        for path in candidates {
-            self.enqueue(path, false);
+        if let Some(index) = preferred_neighbor(
+            self.index,
+            self.files.len(),
+            self.prefetch_direction,
+        ) {
+            self.enqueue(self.files[index].clone(), false);
         }
     }
 
@@ -205,6 +226,7 @@ impl AppState {
             return;
         }
         self.index = next as usize;
+        self.prefetch_direction = delta.signum();
         self.load_current();
     }
 
@@ -222,7 +244,7 @@ impl AppState {
                     if self.is_current_path(&path) {
                         self.active_frame = Some(Arc::new(frame));
                         self.clamp_pan();
-                        self.status = "Preview ready · preparing tiled fit image".to_owned();
+                        self.status = "Preview ready · finishing display image".to_owned();
                         self.invalidate();
                     }
                 }
@@ -696,6 +718,18 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+fn preferred_neighbor(index: usize, count: usize, direction: isize) -> Option<usize> {
+    if direction < 0 && index > 0 {
+        Some(index - 1)
+    } else if index + 1 < count {
+        Some(index + 1)
+    } else if index > 0 {
+        Some(index - 1)
+    } else {
+        None
+    }
+}
+
 fn navigation_button_rect(width: i32, height: i32, action: NavigationAction) -> RECT {
     let width = width.max(0);
     let height = height.max(0);
@@ -949,34 +983,40 @@ unsafe fn draw_navigation_button(
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
-    let fill = if !enabled {
-        rgb(29, 31, 36)
+
+    // Keep the side controls as clean chevrons rather than circular buttons.
+    // The dark keyline keeps them legible over both bright and dark photos.
+    let center_x = (rect.left + rect.right) / 2;
+    let center_y = (rect.top + rect.bottom) / 2;
+    let height = if hovered && enabled { 12 } else { 10 };
+    let half_width = if hovered && enabled { 7 } else { 6 };
+    let outward = if hovered && enabled { 2 } else { 0 };
+    let outward = match action {
+        NavigationAction::Previous => -outward,
+        NavigationAction::Next => outward,
+    };
+    let (start_x, tip_x) = match action {
+        NavigationAction::Previous => (
+            center_x + half_width + outward,
+            center_x - half_width + outward,
+        ),
+        NavigationAction::Next => (
+            center_x - half_width + outward,
+            center_x + half_width + outward,
+        ),
+    };
+    let arrow = if !enabled {
+        rgb(145, 149, 158)
     } else if hovered {
-        rgb(61, 64, 72)
+        rgb(255, 255, 255)
     } else {
-        rgb(39, 42, 48)
+        rgb(229, 232, 238)
     };
-    let border = if !enabled {
-        rgb(48, 51, 58)
-    } else if hovered {
-        rgb(99, 103, 113)
-    } else {
-        rgb(70, 74, 83)
-    };
-    let arrow = if enabled {
-        rgb(232, 234, 239)
-    } else {
-        rgb(102, 106, 115)
-    };
-    let brush = CreateSolidBrush(fill);
-    let border_pen = CreatePen(PS_SOLID, 1, border);
-    let arrow_pen = CreatePen(PS_SOLID, 2, arrow);
-    if brush.is_null() || border_pen.is_null() || arrow_pen.is_null() {
-        if !brush.is_null() {
-            DeleteObject(brush as HGDIOBJ);
-        }
-        if !border_pen.is_null() {
-            DeleteObject(border_pen as HGDIOBJ);
+    let shadow_pen = CreatePen(PS_SOLID, 5, rgb(8, 10, 14));
+    let arrow_pen = CreatePen(PS_SOLID, if hovered { 3 } else { 2 }, arrow);
+    if shadow_pen.is_null() || arrow_pen.is_null() {
+        if !shadow_pen.is_null() {
+            DeleteObject(shadow_pen as HGDIOBJ);
         }
         if !arrow_pen.is_null() {
             DeleteObject(arrow_pen as HGDIOBJ);
@@ -984,25 +1024,17 @@ unsafe fn draw_navigation_button(
         return;
     }
 
-    let previous_brush = SelectObject(dc, brush as HGDIOBJ);
-    let previous_pen = SelectObject(dc, border_pen as HGDIOBJ);
-    Ellipse(dc, rect.left, rect.top, rect.right, rect.bottom);
-    let old_arrow_pen = SelectObject(dc, arrow_pen as HGDIOBJ);
-    let center_x = (rect.left + rect.right) / 2;
-    let center_y = (rect.top + rect.bottom) / 2;
-    let (start_x, end_x) = match action {
-        NavigationAction::Previous => (center_x + 5, center_x - 5),
-        NavigationAction::Next => (center_x - 5, center_x + 5),
-    };
-    MoveToEx(dc, start_x, center_y - 9, null_mut());
-    LineTo(dc, end_x, center_y);
-    LineTo(dc, start_x, center_y + 9);
-    SelectObject(dc, old_arrow_pen);
-    SelectObject(dc, previous_pen);
-    SelectObject(dc, previous_brush);
+    let old_pen = SelectObject(dc, shadow_pen as HGDIOBJ);
+    MoveToEx(dc, start_x + 1, center_y - height + 1, null_mut());
+    LineTo(dc, tip_x + 1, center_y + 1);
+    LineTo(dc, start_x + 1, center_y + height + 1);
+    SelectObject(dc, arrow_pen as HGDIOBJ);
+    MoveToEx(dc, start_x, center_y - height, null_mut());
+    LineTo(dc, tip_x, center_y);
+    LineTo(dc, start_x, center_y + height);
+    SelectObject(dc, old_pen);
     DeleteObject(arrow_pen as HGDIOBJ);
-    DeleteObject(border_pen as HGDIOBJ);
-    DeleteObject(brush as HGDIOBJ);
+    DeleteObject(shadow_pen as HGDIOBJ);
 }
 
 unsafe fn draw_frame(
@@ -1032,52 +1064,46 @@ unsafe fn draw_frame(
     let image_left = area_left + (area_width - draw_width) / 2 + pan_x;
     let image_top = area_top + (area_height - draw_height) / 2 + pan_y;
 
-    // Use high-quality GDI resampling so fitting or zooming does not leave photos jagged.
+    // A single top-down DIB keeps the fit/zoom path seam-free and avoids
+    // rebuilding or copying per-tile buffers on each repaint.
     SetStretchBltMode(dc, HALFTONE);
     SetBrushOrgEx(dc, 0, 0, null_mut());
-
-    for tile in &frame.tiles {
-        let left = image_left + (tile.x as f32 * scale).floor() as i32;
-        let top = image_top + (tile.y as f32 * scale).floor() as i32;
-        let right = image_left + ((tile.x + tile.width) as f32 * scale).ceil() as i32;
-        let bottom = image_top + ((tile.y + tile.height) as f32 * scale).ceil() as i32;
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: tile.width as i32,
-                biHeight: -(tile.height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: tile.pixels.len() as u32,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [RGBQUAD {
-                rgbBlue: 0,
-                rgbGreen: 0,
-                rgbRed: 0,
-                rgbReserved: 0,
-            }],
-        };
-        StretchDIBits(
-            dc,
-            left,
-            top,
-            (right - left).max(1),
-            (bottom - top).max(1),
-            0,
-            0,
-            tile.width as i32,
-            tile.height as i32,
-            tile.pixels.as_ptr().cast::<c_void>(),
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: frame.width as i32,
+            biHeight: -(frame.height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: frame.pixels.len() as u32,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
+    };
+    StretchDIBits(
+        dc,
+        image_left,
+        image_top,
+        draw_width,
+        draw_height,
+        0,
+        0,
+        frame.width as i32,
+        frame.height as i32,
+        frame.pixels.as_ptr().cast::<c_void>(),
+        &info,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
 }
 
 unsafe fn draw_centered_text(
@@ -1150,6 +1176,15 @@ mod tests {
         assert_eq!(files, vec![first, selected]);
         assert_eq!(index, 1);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn prefetch_follows_navigation_direction_and_stays_in_bounds() {
+        assert_eq!(preferred_neighbor(1, 4, 1), Some(2));
+        assert_eq!(preferred_neighbor(1, 4, -1), Some(0));
+        assert_eq!(preferred_neighbor(3, 4, 1), Some(2));
+        assert_eq!(preferred_neighbor(0, 4, -1), Some(1));
+        assert_eq!(preferred_neighbor(0, 1, 1), None);
     }
 
     #[test]

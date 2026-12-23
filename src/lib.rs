@@ -1,8 +1,8 @@
-//! Decode, preview, tile, and cache images for the PhotoLite Windows shell.
+//! Decode, preview, and cache images for the PhotoLite Windows shell.
 //!
 //! Decoded sources are reduced to a bounded preview raster before they cross the
 //! worker/UI boundary. The preview is emitted first (up to 512 px), followed by
-//! 512 px tiles from a raster capped at 2048 px on its longest side.
+//! one top-down BGRA display buffer capped at 2048 px on its longest side.
 
 use image::{
     DynamicImage, ImageDecoder, ImageReader, Limits,
@@ -17,9 +17,8 @@ use std::{
 
 pub const PREVIEW_SIDE: u32 = 512;
 pub const MAX_RASTER_SIDE: u32 = 2048;
-pub const TILE_SIDE: u32 = 512;
-pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
-pub const DEFAULT_CACHE_ENTRIES: usize = 8;
+pub const DEFAULT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_CACHE_ENTRIES: usize = 4;
 /// Neutral canvas color used when compositing alpha-bearing images for GDI.
 pub const CANVAS_BACKGROUND_RGB: [u8; 3] = [22, 24, 29];
 
@@ -28,32 +27,22 @@ const MAX_DECODE_ALLOCATION: u64 = 256 * 1024 * 1024;
 const MAX_SOURCE_DIMENSION: u32 = 32_768;
 const MAX_SOURCE_PIXELS: u64 = 100_000_000;
 
-/// A top-down BGRA DIB tile suitable for `StretchDIBits`.
-#[derive(Debug)]
-pub struct Tile {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u8>,
-}
-
-/// Screen-sized image data. `width`/`height` describe the reduced raster;
-/// `source_width`/`source_height` preserve the oriented original dimensions.
+/// Screen-sized image data in top-down BGRA format for one GDI blit.
+/// `width`/`height` describe the reduced raster; `source_width`/`source_height`
+/// preserve the oriented original dimensions.
 #[derive(Debug)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub source_width: u32,
     pub source_height: u32,
-    pub tiles: Vec<Tile>,
-    byte_len: usize,
+    pub pixels: Vec<u8>,
 }
 
 impl Frame {
     /// Number of owned pixel bytes in the frame.
     pub fn byte_len(&self) -> usize {
-        self.byte_len
+        self.pixels.len()
     }
 
     fn from_dynamic(image: DynamicImage, source_width: u32, source_height: u32) -> Self {
@@ -67,54 +56,23 @@ impl Frame {
         height: u32,
         source_width: u32,
         source_height: u32,
-        rgba: Vec<u8>,
+        mut pixels: Vec<u8>,
     ) -> Self {
-        let mut tiles = Vec::new();
-        let mut byte_len = 0usize;
-        let stride = width as usize * 4;
-
-        let mut y = 0;
-        while y < height {
-            let tile_height = TILE_SIDE.min(height - y);
-            let mut x = 0;
-            while x < width {
-                let tile_width = TILE_SIDE.min(width - x);
-                let capacity = tile_width as usize * tile_height as usize * 4;
-                let mut pixels = Vec::with_capacity(capacity);
-
-                for row in y..(y + tile_height) {
-                    let first = row as usize * stride + x as usize * 4;
-                    let last = first + tile_width as usize * 4;
-                    for pixel in rgba[first..last].chunks_exact(4) {
-                        // GDI's 32-bit BI_RGB layout is B, G, R, unused. Composite
-                        // transparency against the same neutral background the window uses.
-                        let alpha = u32::from(pixel[3]);
-                        let blend = |foreground: u8, background: u8| {
-                            ((u32::from(foreground) * alpha
-                                + u32::from(background) * (255 - alpha)
-                                + 127)
-                                / 255) as u8
-                        };
-                        pixels.extend_from_slice(&[
-                            blend(pixel[2], CANVAS_BACKGROUND_RGB[2]),
-                            blend(pixel[1], CANVAS_BACKGROUND_RGB[1]),
-                            blend(pixel[0], CANVAS_BACKGROUND_RGB[0]),
-                            255,
-                        ]);
-                    }
-                }
-
-                byte_len += pixels.len();
-                tiles.push(Tile {
-                    x,
-                    y,
-                    width: tile_width,
-                    height: tile_height,
-                    pixels,
-                });
-                x += tile_width;
-            }
-            y += tile_height;
+        // Reuse the final pixel allocation: composite alpha over the canvas and
+        // convert RGBA to GDI's B, G, R, unused-byte order in place.
+        for pixel in pixels.chunks_exact_mut(4) {
+            let [red, green, blue, alpha] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+            let alpha = u32::from(alpha);
+            let blend = |foreground: u8, background: u8| {
+                ((u32::from(foreground) * alpha
+                    + u32::from(background) * (255 - alpha)
+                    + 127)
+                    / 255) as u8
+            };
+            pixel[0] = blend(blue, CANVAS_BACKGROUND_RGB[2]);
+            pixel[1] = blend(green, CANVAS_BACKGROUND_RGB[1]);
+            pixel[2] = blend(red, CANVAS_BACKGROUND_RGB[0]);
+            pixel[3] = 255;
         }
 
         Self {
@@ -122,19 +80,19 @@ impl Frame {
             height,
             source_width,
             source_height,
-            tiles,
-            byte_len,
+            pixels,
         }
     }
 }
 
-/// Decode one file and return its final (tiled) screen preview.
+/// Decode one file and return its bounded screen-sized display frame.
 pub fn decode_path(path: &Path) -> Result<Frame, String> {
     decode_path_with_preview(path, |_| {})
 }
 
 /// Decode one image. The callback receives a quick, small preview before the
-/// final 2048 px tiled raster is split and handed back to the caller.
+/// final display raster, capped at 2048 px on its longest edge, is handed back
+/// to the caller.
 pub fn decode_path_with_preview<F>(path: &Path, mut on_preview: F) -> Result<Frame, String>
 where
     F: FnMut(Frame),
@@ -595,8 +553,7 @@ mod tests {
             height: 1,
             source_width: 1,
             source_height: 1,
-            tiles: Vec::new(),
-            byte_len: size,
+            pixels: vec![0; size],
         })
     }
 
@@ -614,7 +571,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            frame.tiles[0].pixels,
+            frame.pixels,
             vec![220, 120, 24, 255, 14, 12, 139, 255, 29, 24, 22, 255]
         );
     }
@@ -639,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn large_source_is_downsampled_and_split_into_bounded_tiles() {
+    fn large_source_is_downsampled_into_one_bounded_display_buffer() {
         let dir = temp_dir("large");
         let path = dir.join("4k.png");
         let image = ImageBuffer::<Rgba<u8>, _>::from_pixel(4096, 2048, Rgba([15, 80, 180, 255]));
@@ -648,8 +605,8 @@ mod tests {
 
         let frame = decode_path(&path).unwrap();
         assert_eq!((frame.width, frame.height), (2048, 1024));
-        assert_eq!(frame.tiles.len(), 8);
-        assert_eq!(frame.byte_len(), 8 * 1024 * 1024usize);
+        assert_eq!(frame.pixels.len(), 8 * 1024 * 1024usize);
+        assert_eq!(frame.byte_len(), frame.pixels.len());
         let _ = fs::remove_dir_all(dir);
     }
 
